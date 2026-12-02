@@ -34,6 +34,8 @@ EM_Oracle <- function(
 ){
   
   if (!is.list(y)) y <- list(y)
+  patterns <- if (dist_class == "mvbern") bern_patterns(y)
+  if (is.null(m)) m <- nrow(A_true)
   
   ## ---- 1) Extract row-tying structure from A_true ----
   oracle_extract_groups <- function(A_true){
@@ -112,6 +114,7 @@ EM_Oracle <- function(
     if (!is.matrix(A) || nrow(A) != m || ncol(A) != m) stop("A must be an m x m matrix.")
   }
   
+  if (dist_class == "mvbern" && is.null(parameter)) parameter <- bern_initial(patterns, m)
   if (is.null(parameter)) {
     if (dist_class == "mvnorm") {
       parameter <- init_par_mv(y, m, dist_class)$emission
@@ -128,136 +131,149 @@ EM_Oracle <- function(
     x <- stationary_dist(A)
     m_loc <- ncol(A)
     
-    U <- list()
-    V_sum <- list()
-    
-    tot_time <- length(unlist(y))
-    ydim <- 1
-    if (dist_class == "mvnorm"){
-      ydim <- ncol(y[[1]])
-      tot_time <- length(unlist(y)) / ydim
-    }
-    
+    # Previous position-wise E-step and emission M-step.
+    # U <- list()
+    # V_sum <- list()
+
+    # tot_time <- length(unlist(y))
+    # ydim <- 1
+    # if (dist_class == "mvnorm"){
+    #   ydim <- ncol(y[[1]])
+    #   tot_time <- length(unlist(y)) / ydim
+    # }
+
+    # setTxtProgressBar(pb, 1)
+    # cat(" E_step: Calculating Expected Emission Probabilities")
+
+    # if (is.null(prob_prev)){
+    #   em_mat_list <- lapply(y, em_prob_mat, x = x, dist_class = dist_class, parameter = parameter)
+    # } else {
+    #   em_mat_list <- prob_prev
+    # }
+
+    # setTxtProgressBar(pb, 2)
+    # cat(" E-step: Forward Backward Algotithm                         ")
+
+    # f_mat_list <- mapply(function(yy, em) { Log_f_algorithm(x, yy, A, em) },
+    #                      yy = y, em = em_mat_list, SIMPLIFY = FALSE)
+    # b_mat_list <- mapply(function(yy, em) { Log_b_algorithm(x, yy, A, em) },
+    #                      yy = y, em = em_mat_list, SIMPLIFY = FALSE)
+
+    # for (obs in seq_along(y)){
+    #   sub_time <- length(y[[obs]]) / ydim
+    #   em_mat <- em_mat_list[[obs]]
+    #   f_mat <- f_mat_list[[obs]]
+    #   b_mat <- b_mat_list[[obs]]
+
+    #   Uj <- matrix(NA, nrow = m_loc, ncol = sub_time)
+    #   fb_mat1 <- f_mat + b_mat
+
+    #   for (t in 1:(sub_time - 1)){
+    #     Uj[, t] <- exp(fb_mat1[, t] - logsum(fb_mat1[, t]))
+
+    #     junk <- exp(
+    #       matrix(rep(f_mat[, t], m_loc), byrow = FALSE, nrow = m_loc) +
+    #         matrix(rep(b_mat[, t + 1] + log(em_mat[, t + 1]), m_loc), byrow = TRUE, nrow = m_loc) +
+    #         log(A) - logsum(fb_mat1[, t])
+    #     )
+
+    #     V_sum[[length(V_sum) + 1]] <- junk
+    #   }
+
+    #   Uj[, sub_time] <- exp(fb_mat1[, sub_time] - logsum(fb_mat1[, sub_time]))
+    #   U[[length(U) + 1]] <- Uj
+    # }
+
+    # V_sum <- Reduce("+", V_sum)
+
+    # ## M-step: emission parameters
+    # setTxtProgressBar(pb, 3)
+    # cat(" M-step: Maximizing emission parameters                        ")
+
+    # if (dist_class == "pois"){
+    #   new_par <- list()
+    #   for (i in 1:m_loc){
+    #     U_sum <- Reduce("+", lapply(U, function(X) sum(X[i, ])))
+    #     UY_sum <- sum(mapply(function(X, Y) sum(X * Y[i, ]), X = y, Y = U))
+    #     new_par[[i]] <- list(mean = as.numeric(UY_sum / U_sum))
+    #   }
+    #   parameter <- new_par
+
+    #   # keep only initial gamma for pi-estimation usage downstream (same as your code)
+    #   U_junk <- list(matrix(0, nrow = m_loc, ncol = 1))
+    #   for (el in U) U_junk[[1]] <- U_junk[[1]] + el[, 1]
+    #   U <- U_junk
+    # }
+
+    # if (dist_class == "norm"){
+    #   new_par <- list()
+    #   for (i in 1:m_loc){
+    #     U_sum <- Reduce("+", lapply(U, function(X) sum(X[i, ])))
+    #     UY_sum <- sum(mapply(function(X, Y) sum(X * Y[i, ]), X = y, Y = U))
+    #     junk_mu <- UY_sum / U_sum
+
+    #     UY2_sum <- Reduce("+",
+    #                       mapply(function(X, Y){
+    #                         Reduce("+", mapply("*", as.list(Y[i, ]),
+    #                                            lapply(as.list(data.frame(t(X))), function(xx) ((junk_mu - matrix(xx))^2)),
+    #                                            SIMPLIFY = FALSE))
+    #                       }, X = y, Y = U, SIMPLIFY = FALSE)
+    #     )
+
+    #     new_par[[i]] <- list(
+    #       mean = as.numeric(UY_sum / U_sum),
+    #       sd   = as.numeric(sqrt(UY2_sum / U_sum))
+    #     )
+    #   }
+    #   parameter <- new_par
+
+    #   U_junk <- list(matrix(0, nrow = m_loc, ncol = 1))
+    #   for (el in U) U_junk[[1]] <- U_junk[[1]] + el[, 1]
+    #   U <- U_junk
+    # }
+
+    # if (dist_class == "mvnorm"){
+    #   new_par <- list()
+    #   for (i in 1:m_loc){
+    #     U_sum <- Reduce("+", lapply(U, function(X) sum(X[i, ])))
+
+    #     UY_sum <- rowSums(mapply(function(X, Y){
+    #       rowSums(t(X) * matrix(rep(Y[i, ], time = ydim), nrow = ydim, byrow = TRUE))
+    #     }, X = y, Y = U))
+
+    #     junk_mu <- UY_sum / U_sum
+
+    #     UY2_sum <- Reduce("+",
+    #                       mapply(function(X, Y){
+    #                         Reduce("+", mapply("*", as.list(Y[i, ]),
+    #                                            lapply(as.list(data.frame(t(X))), function(xx){
+    #                                              (junk_mu - matrix(xx)) %*% t(junk_mu - matrix(xx))
+    #                                            }),
+    #                                            SIMPLIFY = FALSE))
+    #                       }, X = y, Y = U, SIMPLIFY = FALSE)
+    #     )
+
+    #     new_par[[i]] <- list(mean = UY_sum / U_sum, sigma = UY2_sum / U_sum)
+    #   }
+    #   parameter <- new_par
+
+    #   U_junk <- list(matrix(0, nrow = m_loc, ncol = 1))
+    #   for (el in U) U_junk[[1]] <- U_junk[[1]] + el[, 1]
+    #   U <- U_junk
+    # }
+
+    # Shared R E-step and distribution-specific emission M-step.
     setTxtProgressBar(pb, 1)
-    cat(" E_step: Calculating Expected Emission Probabilities")
-    
-    if (is.null(prob_prev)){
-      em_mat_list <- lapply(y, em_prob_mat, x = x, dist_class = dist_class, parameter = parameter)
-    } else {
-      em_mat_list <- prob_prev
-    }
-    
+    if (is.null(prob_prev)) prob_prev <- em_prob_cache(y, x, dist_class, parameter, patterns)
     setTxtProgressBar(pb, 2)
-    cat(" E-step: Forward Backward Algotithm                         ")
-    
-    f_mat_list <- mapply(function(yy, em) { Log_f_algorithm(x, yy, A, em) },
-                         yy = y, em = em_mat_list, SIMPLIFY = FALSE)
-    b_mat_list <- mapply(function(yy, em) { Log_b_algorithm(x, yy, A, em) },
-                         yy = y, em = em_mat_list, SIMPLIFY = FALSE)
-    
-    for (obs in seq_along(y)){
-      sub_time <- length(y[[obs]]) / ydim
-      em_mat <- em_mat_list[[obs]]
-      f_mat <- f_mat_list[[obs]]
-      b_mat <- b_mat_list[[obs]]
-      
-      Uj <- matrix(NA, nrow = m_loc, ncol = sub_time)
-      fb_mat1 <- f_mat + b_mat
-      
-      for (t in 1:(sub_time - 1)){
-        Uj[, t] <- exp(fb_mat1[, t] - logsum(fb_mat1[, t]))
-        
-        junk <- exp(
-          matrix(rep(f_mat[, t], m_loc), byrow = FALSE, nrow = m_loc) +
-            matrix(rep(b_mat[, t + 1] + log(em_mat[, t + 1]), m_loc), byrow = TRUE, nrow = m_loc) +
-            log(A) - logsum(fb_mat1[, t])
-        )
-        
-        V_sum[[length(V_sum) + 1]] <- junk
-      }
-      
-      Uj[, sub_time] <- exp(fb_mat1[, sub_time] - logsum(fb_mat1[, sub_time]))
-      U[[length(U) + 1]] <- Uj
-    }
-    
-    V_sum <- Reduce("+", V_sum)
-    
-    ## M-step: emission parameters
+    stats <- em_expectations(y, A, x, prob_prev, patterns)
     setTxtProgressBar(pb, 3)
-    cat(" M-step: Maximizing emission parameters                        ")
-    
-    if (dist_class == "pois"){
-      new_par <- list()
-      for (i in 1:m_loc){
-        U_sum <- Reduce("+", lapply(U, function(X) sum(X[i, ])))
-        UY_sum <- sum(mapply(function(X, Y) sum(X * Y[i, ]), X = y, Y = U))
-        new_par[[i]] <- list(mean = as.numeric(UY_sum / U_sum))
-      }
-      parameter <- new_par
-      
-      # keep only initial gamma for pi-estimation usage downstream (same as your code)
-      U_junk <- list(matrix(0, nrow = m_loc, ncol = 1))
-      for (el in U) U_junk[[1]] <- U_junk[[1]] + el[, 1]
-      U <- U_junk
-    }
-    
-    if (dist_class == "norm"){
-      new_par <- list()
-      for (i in 1:m_loc){
-        U_sum <- Reduce("+", lapply(U, function(X) sum(X[i, ])))
-        UY_sum <- sum(mapply(function(X, Y) sum(X * Y[i, ]), X = y, Y = U))
-        junk_mu <- UY_sum / U_sum
-        
-        UY2_sum <- Reduce("+",
-                          mapply(function(X, Y){
-                            Reduce("+", mapply("*", as.list(Y[i, ]),
-                                               lapply(as.list(data.frame(t(X))), function(xx) ((junk_mu - matrix(xx))^2)),
-                                               SIMPLIFY = FALSE))
-                          }, X = y, Y = U, SIMPLIFY = FALSE)
-        )
-        
-        new_par[[i]] <- list(
-          mean = as.numeric(UY_sum / U_sum),
-          sd   = as.numeric(sqrt(UY2_sum / U_sum))
-        )
-      }
-      parameter <- new_par
-      
-      U_junk <- list(matrix(0, nrow = m_loc, ncol = 1))
-      for (el in U) U_junk[[1]] <- U_junk[[1]] + el[, 1]
-      U <- U_junk
-    }
-    
-    if (dist_class == "mvnorm"){
-      new_par <- list()
-      for (i in 1:m_loc){
-        U_sum <- Reduce("+", lapply(U, function(X) sum(X[i, ])))
-        
-        UY_sum <- rowSums(mapply(function(X, Y){
-          rowSums(t(X) * matrix(rep(Y[i, ], time = ydim), nrow = ydim, byrow = TRUE))
-        }, X = y, Y = U))
-        
-        junk_mu <- UY_sum / U_sum
-        
-        UY2_sum <- Reduce("+",
-                          mapply(function(X, Y){
-                            Reduce("+", mapply("*", as.list(Y[i, ]),
-                                               lapply(as.list(data.frame(t(X))), function(xx){
-                                                 (junk_mu - matrix(xx)) %*% t(junk_mu - matrix(xx))
-                                               }),
-                                               SIMPLIFY = FALSE))
-                          }, X = y, Y = U, SIMPLIFY = FALSE)
-        )
-        
-        new_par[[i]] <- list(mean = UY_sum / U_sum, sigma = UY2_sum / U_sum)
-      }
-      parameter <- new_par
-      
-      U_junk <- list(matrix(0, nrow = m_loc, ncol = 1))
-      for (el in U) U_junk[[1]] <- U_junk[[1]] + el[, 1]
-      U <- U_junk
-    }
-    
+    parameter <- em_emission_update(y, stats, dist_class, parameter, patterns)
+    U <- stats$start
+    V_sum <- stats$V
+    tot_time <- em_sample_size(y, dist_class)
+    rm(stats)
+
     ## M-step: transition matrix A (automatic oracle row-tying)
     setTxtProgressBar(pb, 4)
     cat(" M-step: Maximizing transition matrix               ")
@@ -363,7 +379,8 @@ EM_Oracle <- function(
     setTxtProgressBar(pb, 5)
     cat(" Calculating Likelihood                          ")
     
-    prob_prev <- lapply(y, em_prob_mat, x = x, dist_class = dist_class, parameter = parameter)
+    # prob_prev <- lapply(y, em_prob_mat, x = x, dist_class = dist_class, parameter = parameter)
+    prob_prev <- em_prob_cache(y, x, dist_class, parameter, patterns)
     LH <- mLHf(y, A, dist_class, parameter, prob_prev) / tot_time
     
     setTxtProgressBar(pb, 6)
@@ -391,7 +408,8 @@ EM_Oracle <- function(
     A <- BWHMM_new$transition
     
     if (z > 1){
-      if (abs(BWHMM_new$Likelihood - BWHMM_old$Likelihood) / abs(BWHMM_old$Likelihood) <= tol) break
+      # if (abs(BWHMM_new$Likelihood - BWHMM_old$Likelihood) / abs(BWHMM_old$Likelihood) <= tol) break
+      if (em_relative_change(BWHMM_old$Likelihood, BWHMM_new$Likelihood) <= tol) break
     }
     BWHMM_old <- BWHMM_new
   }
@@ -402,7 +420,8 @@ EM_Oracle <- function(
     observation = y,
     transition = cf(BWHMM_new$transition)$rc_trans,
     par = BWHMM_new$par,
-    LH = mLHf(y, cf(BWHMM_new$transition)$rc_trans, BWHMM_new$dist_c, BWHMM_new$par),
+    # LH = mLHf(y, cf(BWHMM_new$transition)$rc_trans, BWHMM_new$dist_c, BWHMM_new$par),
+    LH = mLHf(y, cf(BWHMM_new$transition)$rc_trans, dist_class, BWHMM_new$par, BWHMM_new$prob_prev),
     dist_class = BWHMM_new$dist_c,
     time = End_time - Start_time
   )

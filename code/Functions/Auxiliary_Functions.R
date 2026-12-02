@@ -11,16 +11,10 @@ library('SimDesign')
 # Matrix inversion using Rcpp
 Rcpp::cppFunction("arma::mat armaInv(arma::mat x) { return arma::inv(x); }", depends="RcppArmadillo")
 
-# Matrix inversion using SVD
-inv_svd <- function(mat) {
-  mat_svd <- svd(mat)
-  return(mat_svd$v %*% diag(1/(mat_svd$d)) %*% t(mat_svd$u))
-}
 
-#### Norm function ####
-n2_square <- function(x) {sum(x^2)}
-n2_sqrt <- function(x) {sqrt(sum(x^2))}
-
+source("code/Functions/EM_Control.R", local = TRUE)
+source("code/Functions/EM_Estep.R", local = TRUE)
+source("code/Functions/EM_Transition.R", local = TRUE)
 
 #### Log-Sum function ############
 # logxpy(log(x),log(y))=log(x+y)
@@ -28,37 +22,6 @@ logxpy <- function(lx,ly) max(lx,ly) + log1p(exp(-abs(lx-ly)))
 
 logsum <- function(lc) max(lc) + log(sum(exp(lc-max(lc))))
 
-
-#### Pairwise difference matrix generating function ####
-diff_mat <- function(m,n){
-  D1 <- matrix(0, nrow = n*m*(m-1)/2, ncol = m*n)
-  D2 <- matrix(0, nrow = n*m*(m-1)/2, ncol = m*n)
-  for (i in c(0:{m-2})) {
-    for (j in c(0:{m-i-2})) {
-      D1[c({n*j+n*i*(m-(i+1)/2)+1}:{n*j+n*i*(m-(i+1)/2)+n}),c({i*n+1}:{i*n+n})] <- diag(n)
-    }
-  }
-  for (i in c(0:{m-2})) {
-    for (j in c(0:{m-i-2})) {
-      D2[c({n*j+n*i*(m-(i+1)/2)+1}:{n*j+n*i*(m-(i+1)/2)+n}),c({n*(i+j+1)+1}:{n*(i+j+1)+n})] <- diag(n)
-    }
-  }
-  return(D1-D2)
-}
-
-ordered_pairs_diffmat <- function(m){
-  pairs <- matrix(NA_integer_, nrow = m*(m-1)/2, ncol = 2)
-  idx <- 1L
-  for (i in 1:(m-1)) {
-    for (k in (i+1):m) {
-      pairs[idx, ] <- c(i, k)
-      idx <- idx + 1L
-    }
-  }
-  pairs
-}
-
-block_idx <- function(l, B) (1 + B*(l-1)):(B*l)
 
 #### Functions for optimization ####
 # A_vec is a old point,
@@ -92,218 +55,9 @@ grad <- function(A_vec, U, V_sum, t){
   return((gd1+gd2)/t)
 }
 
-# Gradient function for the penalized estimation
-grad_LB<- function(A_vec, U, V_sum, t, LB_par){
-  m <- nrow(V_sum)
-  A1 <- vec2mat(A_vec, m)
-  junk <- -V_sum/A1+V_sum[,m]/(A1[,m])
-  gd2 <- as.vector(t(junk[c(1:m),c(1:(m-1))]))
-  LB_junk <- -1/A1+1/(A1[,m])
-  gd3 <- as.vector(t(LB_junk[c(1:m),c(1:(m-1))]))
-  
-  gd1 <- rep(0, length = (m*(m-1)))
-  junk1 <- Matrix::solve(diag(m)-t(A1)+1)
-  Pi <- junk1 %*% matrix(1, nrow=ncol(junk1), ncol=1)
-  for (i in c(1:m)) {
-    for (j in c(1:(m-1))) {
-      junk2 <- rep(0, length = m)
-      junk2[j] <- -Pi[i]
-      junk2[m] <- Pi[i]
-      gd1[(m-1)*(i-1)+j] <- -t(U[[1]]) %*% (-( junk1 %*% junk2 )/Pi)
-    }
-  }
-  return((gd1+gd2)/t+gd3/LB_par)
-}
-
-# Calculating the value of objective function, used for the backtracking line search for newton's method
-g_func_ori <- function(A_vec, U, V_sum, t){
-  m <- nrow(V_sum)
-  A1 <- vec2mat(A_vec, m)
-  g2 <- -sum(V_sum * log(A1))
-  
-  Pi <- stationary_dist(A1)
-  g1 <- -t(U[[1]]) %*% log(Pi)
-  
-  return((g1+g2)/t)
-}
-
-# Calculating value of Log-barrier term.
-LB_term <- function(A_vec, LB_par,m){
-  A1 <- vec2mat(A_vec, m)
-  return(-sum(log(A1))/LB_par)
-}
-
-# Calculating the hessian matrix for the newton's method(non-penalized estimation)
-hessian_nonpen <- function(A_vec, V_sum, LB_par,m,tot_time) {
-  q <- m - 1L
-  p <- m * q
-  invLB <- 1 / LB_par
-  
-  # A_vec -> m x (m-1)
-  A_small <- matrix(A_vec, nrow = m, byrow = TRUE)
-  A_last  <- 1 - rowSums(A_small)
-  
-  # d: m x q,  c: length m
-  d <- (V_sum[, 1:q, drop = FALSE] / tot_time + invLB) / (A_small * A_small)
-  c <- (V_sum[, m] / tot_time + invLB) / (A_last * A_last)
-  
-  hess <- matrix(0, nrow = p, ncol = p)
-  
-  for (i in seq_len(m)) {
-    idx <- ((i - 1L) * q + 1L):(i * q)
-    
-    # block fill: off-diagonal c_i
-    hess[idx, idx] <- c[i]
-    
-    # diagonal only: + d_i
-    diag_pos <- idx + (idx - 1L) * p  # row + (col-1)*nrow, here: row=col=idx
-    hess[diag_pos] <- hess[diag_pos] + d[i, ]
-  }
-  
-  hess
-  
-  # hess <- matrix(0, ncol = m*(m-1), nrow = m*(m-1))
-  # A1 <- vec2mat(A_vec,m)
-  # for (i1 in c(1:m)) {
-  #   for (j1 in c(1:(m-1))) {
-  #     for (i2 in c(1:m)) {
-  #       for (j2 in c(1:(m-1))) {
-  #         if ( i1 == i2 && j1 == j2){
-  #           hess[((i1-1)*(m-1)+j1),((i2-1)*(m-1)+j2)] <- (V_sum[i1,j1]/tot_time+1/LB_par)/(A1[i1,j1]^2)+(V_sum[i1,m]/tot_time+1/LB_par)/(A1[i1,m]^2)
-  #         } else if (i1 == i2){
-  #           hess[((i1-1)*(m-1)+j1),((i2-1)*(m-1)+j2)] <- (V_sum[i1,m]/tot_time+1/LB_par)/(A1[i1,m]^2)
-  #         }
-  #       }
-  #     }
-  #   }
-  # }
-  # return(hess)
-}
-
-# Calculating the hessian matrix for the newton's method(penalized estimation)
-hessian <- function(A_vec, V_sum, rho, LB_par,m,tot_time) {
-  q <- m - 1L
-  p <- m * q
-  invLB <- 1 / LB_par
-  
-  A_small <- matrix(A_vec, nrow = m, byrow = TRUE)
-  A_last  <- 1 - rowSums(A_small)
-  
-  d <- (V_sum[, 1:q, drop = FALSE] / tot_time + invLB) / (A_small * A_small)
-  c <- (V_sum[, m] / tot_time + invLB) / (A_last * A_last)
-  
-  hess <- matrix(0, nrow = p, ncol = p)
-  
-  # 1) Likelihood + barrier: row-wise blocks
-  for (i in seq_len(m)) {
-    idx <- ((i - 1L) * q + 1L):(i * q)
-    hess[idx, idx] <- c[i]
-    
-    diag_pos <- idx + (idx - 1L) * p
-    hess[diag_pos] <- hess[diag_pos] + d[i, ]
-  }
-  
-  # 2) ADMM quadratic: for each column j, add rho*(mI - J)
-  if (rho != 0) {
-    for (j in seq_len(q)) {
-      idx <- seq.int(j, by = q, length.out = m)  # same column across rows
-      
-      # -rho * J 
-      hess[idx, idx] <- hess[idx, idx] - rho
-      
-      # +rho * m * I
-      diag_pos <- idx + (idx - 1L) * p
-      hess[diag_pos] <- hess[diag_pos] + rho * m
-    }
-  }
-  
-  hess
-  
-  # hess <- matrix(0, ncol = m*(m-1), nrow = m*(m-1))
-  # A1 <- vec2mat(A_vec,m)
-  # for (i1 in c(1:m)) {
-  #   for (j1 in c(1:(m-1))) {
-  #     for (i2 in c(1:m)) {
-  #       for (j2 in c(1:(m-1))) {
-  #         if ( i1 == i2 && j1 == j2){
-  #           hess[((i1-1)*(m-1)+j1),((i2-1)*(m-1)+j2)] <- (V_sum[i1,j1]/tot_time+1/LB_par)/(A1[i1,j1]^2)+(V_sum[i1,m]/tot_time+1/LB_par)/(A1[i1,m]^2)+rho*(m-1)
-  #         } else if (i1 == i2){
-  #           hess[((i1-1)*(m-1)+j1),((i2-1)*(m-1)+j2)] <- (V_sum[i1,m]/tot_time+1/LB_par)/(A1[i1,m]^2)
-  #         } else if (j1 == j2){
-  #           hess[((i1-1)*(m-1)+j1),((i2-1)*(m-1)+j2)] <- -rho
-  #         }
-  #         
-  #       }
-  #     }
-  #   }
-  # }
-  # return(hess)
-}
 
 
 
-
-#### Functions for ADMM ####
-# Group Thresholding Operater
-GTO <- function(x,t) {
-  if (norm(x, type="2") > 0){
-    return(x * max(0, 1-(t/norm(x, type="2"))))
-  }
-  else{
-    return(x)
-  }
-}
-
-# Updating alpha in ADMM
-update_a <- function(K,rho,gamma,Lambda){
-  K_norm <- n2_sqrt(K)
-  if (Lambda/rho > K_norm ){
-    a_new <- 0
-  }else if (K_norm<= Lambda*(1+1/rho)) {
-    a_new <- (1-(Lambda/rho)/K_norm) * K 
-  }else if ( K_norm > gamma*Lambda ) {
-    a_new <- K
-  } else {
-    a_new <- (rho*(gamma-1)*K_norm - gamma*Lambda)/(rho*(gamma-1)-1) * K / K_norm
-  }
-  return(a_new)
-}
-
-# Calculating the value of SCAD function
-SCAD_pen <- function(var_norm, Lambda, gamma){
-  #var_norm <- norm(D%*%A_vec[group],type="2")
-  if ( var_norm <= Lambda){
-    pen_value <- Lambda * var_norm
-  } else if (var_norm <= gamma*Lambda){
-    pen_value <- (var_norm^2-2*gamma*Lambda*var_norm+Lambda^2)/(2*(1-gamma))
-  } else {
-    pen_value <- Lambda^2 * (gamma+1) /2
-  }
-  return(pen_value)
-}
-
-#### Stationary distribution ####
-# Given a transition matrix, it returns the induced stationary distribution.
-stationary_dist <- function(x) {
-  obj <- -t(x)+1+diag(nrow(x))
-  inv <- tryCatch({Matrix::solve(obj)}, error = function(e) {
-            tryCatch({chol2inv(chol(obj))},
-                          error = function(e) { tryCatch({armaInv(obj)},
-                                                         error = function(e) { return(inv_svd(obj)) }
-                          ) }
-          ) }
-  )
-  inv %*% matrix(1, nrow=nrow(x), ncol=1)
-  
-  }
-
-#### Inverse of Vectorization ####
-# Given a vector x, vectorization of some transition matrix with last column removed, it returns the original transition matrix.
-vec2mat <- function(x,m){
-  A_junk <- matrix(x,nrow=m,ncol=(m-1), byrow = TRUE)
-  B_junk <- 1-matrix(apply(A_junk, MARGIN = 1, sum), nrow=m)
-  return(cbind(A_junk, B_junk))
-}
 #### Multivariate Normal Distribution ####
 # X is a input vector, mean is a mean vector, and sigma_inv is a inverse of the covariance matrix
 mvnorm_inv <- function(X,mean,sigma_inv) {
@@ -325,10 +79,16 @@ mvnorm_inv <- function(X,mean,sigma_inv) {
 # dist_class is a distribution class of the emission probability, 
 # and parameter is a parameter of the emission probabilities.
 em_prob_mat <- function(x, y, dist_class, parameter){
+  if (dist_class == "mvbern") {
+    patterns <- bern_patterns(list(y))
+    return(exp(bern_log_table(patterns, parameter))[, patterns$ids[[1L]], drop = FALSE])
+  }
   if (dist_class == "pois"){
     y <- matrix(y, ncol = 1)
-    junk <- function(li) { return(apply(y, MARGIN = 1, FUN = dpois, mean=li$mean)) }
-    K <- t(sapply(parameter, junk))
+    # junk <- function(li) { return(apply(y, MARGIN = 1, FUN = dpois, mean=li$mean)) }
+    junk <- function(li) dpois(as.numeric(y), lambda = li$mean)
+    # K <- t(sapply(parameter, junk))
+    K <- do.call(rbind, lapply(parameter, junk))
   }
   
   
@@ -336,7 +96,8 @@ em_prob_mat <- function(x, y, dist_class, parameter){
   if (dist_class == "norm"){
     y <- matrix(y, ncol = 1)
     junk <- function(li) { return(apply(y, MARGIN = 1, FUN = dnorm, mean=li$mean, sd=li$sd)) }
-    K <- t(sapply(parameter, junk))
+    # K <- t(sapply(parameter, junk))
+    K <- do.call(rbind, lapply(parameter, junk))
   }
   
   
@@ -346,7 +107,8 @@ em_prob_mat <- function(x, y, dist_class, parameter){
       return(list(mean=li$mean, sigma_inv=sigma_inv))
     })
     junk <- function(li) { return(apply(y, MARGIN = 1, FUN = mvnorm_inv, mean=li$mean, sigma_inv=li$sigma_inv)) }
-    K <- t(sapply(par_inv, junk))
+    # K <- t(sapply(par_inv, junk))
+    K <- do.call(rbind, lapply(par_inv, junk))
   }
   
   K[K==0] <- 1e-300
@@ -375,6 +137,7 @@ Log_f_algorithm <- function(x, y, A, p_mat){
   f_scale <- log(sumfoo)
   foo <- foo/sumfoo
   f_m[,1] <- f_scale+log(foo)
+  if (n == 1L) return(f_m)
   for (i in c(2:n)) {
     foo <- foo %*% A * p_mat[,i]
     sumfoo <- sum(foo)
@@ -401,6 +164,7 @@ Log_b_algorithm <- function(x, y, A, p_mat){
   b_m[,n] <- rep(0,m)
   foo <- rep(1/m,m)
   b_scale <- log(m)
+  if (n == 1L) return(b_m)
   for (i in c((n-1):1)) {
     foo <- A %*% (p_mat[,(i+1)]*foo)
     b_m[,i] <- log(foo)+b_scale
@@ -425,10 +189,13 @@ Log_b_algorithm <- function(x, y, A, p_mat){
 # dist_c is a cistribution class
 # Available input of dist_c in init_par is "norm" and "pois", and init_par_mv is "mvnorm".
 init_par <- function(y, m, dist_c){
+  if (dist_c == "mvbern") {
+    return(list(transition = em_initial_transition(m), emission = bern_initial(bern_patterns(y), m)))
+  }
   if(is.list(y)){
     y <- unlist(y)
   }
-  trans <- 0.8 * diag(m) + rep(0.2 / m, m)
+  trans <- em_initial_transition(m)
   mean <- quantile(quantile(y, c(0.0001,0.9999), na.rm = FALSE,names = F, type = 7), probs = seq(0, 1, 1/(m+1)), na.rm = FALSE,names = F, type = 7)[2:(m+1)]
   para <- list()
   if (dist_c == "pois"){
@@ -456,7 +223,7 @@ init_par_mv <- function(y, m, dist_c){
     y <- Reduce(rbind,y)
   }
   d <- ncol(y)
-  trans <- 0.8 * diag(m) + rep(0.2 / m, m)
+  trans <- em_initial_transition(m)
   
   #mean
   mean <- matrix(NA, nrow = m, ncol = d)
@@ -535,52 +302,6 @@ cf <- function(A) {
   return(L)
 }
 
-cluster_from_a <- function(a, m, eps_fuse = .Machine$double.eps){
-  B <- m - 1
-  pairs <- ordered_pairs_diffmat(m)
-  
-  # union-find
-  parent <- 1:m
-  findp <- function(x){
-    while(parent[x] != x) x <- parent[x]
-    x
-  }
-  unionp <- function(x, y){
-    rx <- findp(x); ry <- findp(y)
-    if (rx != ry) parent[ry] <<- rx
-  }
-  
-  for (l in 1:nrow(pairs)) {
-    idx <- (1 + B*(l-1)):(B*l)
-    if (sqrt(sum(a[idx]^2)) <= eps_fuse) {
-      unionp(pairs[l,1], pairs[l,2])
-    }
-  }
-  
-  roots <- vapply(1:m, findp, numeric(1))
-  split(1:m, roots)
-}
-
-refit_A_by_groups_mean <- function(A, groups, eps = .Machine$double.eps, renormalize = TRUE) {
-  A_new <- A
-  m <- ncol(A)
-  
-  for (g in groups) {
-    
-    rowG <- colMeans(A[g, , drop = FALSE])
-    
-    if (renormalize) {
-      rowG <- pmax(rowG, eps)
-      rowG <- rowG / sum(rowG)
-    }
-    
-    A_new[g, ] <- matrix(rowG, nrow = length(g), ncol = m, byrow = TRUE)
-  }
-  
-  A_new
-}
-
-
 #### Function for TPR, FPR, TP, FP ####
 # TI = cf(True transition matrix)$index
 # EI = cf(Estimated transition matrix)$index
@@ -622,6 +343,10 @@ TFPN <- function(TI, EI){
 # parameter is a parameter for emission probability, 
 # and if there is a prob_prev, a pre-calculated probability distribution, we use them.
 LHf <- function(y, A, dist_class, parameter, prob_prev=NULL, x=NULL) {
+  if (dist_class == "mvbern") {
+    cached <- if (is.null(prob_prev) || inherits(prob_prev, "chmm_bern_cache")) prob_prev else list(prob_prev)
+    return(mLHf(list(y), A, dist_class, parameter, cached, x))
+  }
   if (is.null(x)){
     x <- stationary_dist(A)
   }
@@ -637,6 +362,21 @@ LHf <- function(y, A, dist_class, parameter, prob_prev=NULL, x=NULL) {
 
 # mLHf is a Likelihood function for multiple data
 mLHf <- function(y, A, dist_class, parameter, prob_prev=NULL, x=NULL){
+  if (dist_class == "mvbern") {
+    if (is.null(x)) x <- stationary_dist(A)
+    if (!is.list(y)) y <- list(y)
+    if (is.null(prob_prev)) prob_prev <- em_prob_cache(y, x, dist_class, parameter)
+    if (inherits(prob_prev, "chmm_bern_cache")) {
+      cache <- prob_prev
+      return(sum(vapply(cache$ids, function(id) {
+        ll <- em_sequence_fb(A, x, cache$value, id, FALSE, cache$log_value)$ll
+        ll + sum(cache$shift[id])
+      }, numeric(1))))
+    }
+    return(sum(vapply(prob_prev, function(E) {
+      em_sequence_fb(A, x, E, seq_len(ncol(E)), FALSE)$ll
+    }, numeric(1))))
+  }
   LH <- 0
   
   junk_func <- function(junk) {LHf(junk, A, dist_class, parameter,x=x)}
@@ -656,19 +396,21 @@ mLHf <- function(y, A, dist_class, parameter, prob_prev=NULL, x=NULL){
 #### BIC score function ####
 # iLH is a pre-calculated log-likelihood
 BICscore <- function(y, A, dist_class, parameter, iLH=NULL){
-  if (dist_class == 'mvnorm'){
-    x <- stationary_dist(A)
-    n <- length(unlist(y))/ncol(y[[1]])
-    cf_A <- cf(A)
-    if (is.null(iLH)){  LH <- mLHf(y, cf_A$rc_trans, dist_class, parameter) }
-    else{LH <- iLH}
-    clust_ind <- length(cf_A$index)
-    df <- length(unlist(parameter)) + clust_ind * (ncol(A) - 1)
-    return(-2*LH + df*log(n))
-  }
+  # if (dist_class == 'mvnorm'){
+  #   x <- stationary_dist(A)
+  #   n <- length(unlist(y))/ncol(y[[1]])
+  #   cf_A <- cf(A)
+  #   if (is.null(iLH)){  LH <- mLHf(y, cf_A$rc_trans, dist_class, parameter) }
+  #   else{LH <- iLH}
+  #   clust_ind <- length(cf_A$index)
+  #   df <- length(unlist(parameter)) + clust_ind * (ncol(A) - 1)
+  #   return(-2*LH + df*log(n))
+  # }
+  # cf_A <- cf(A)
+  # x <- stationary_dist(A)
+  # n <- length(unlist(y))
+  n <- em_sample_size(y, dist_class)
   cf_A <- cf(A)
-  x <- stationary_dist(A)
-  n <- length(unlist(y))
   if (is.null(iLH)){  LH <- mLHf(y, cf_A$rc_trans, dist_class, parameter) }
   else{LH <- iLH}
   clust_ind <- length(cf_A$index)
