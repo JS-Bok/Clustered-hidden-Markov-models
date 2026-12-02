@@ -95,7 +95,9 @@ run_batch <- function(repo, opts, fit, rscript, flock) {
   }
   Sys.setenv(OPENBLAS_NUM_THREADS = "1", OMP_NUM_THREADS = "1", MKL_NUM_THREADS = "1",
              BLIS_NUM_THREADS = "1", VECLIB_MAXIMUM_THREADS = "1")
-  processx::run(rscript, c(fit, "--check"), wd = repo, stdout = "", stderr = "2>&1")
+  check <- processx::run(rscript, c(fit, "--check"), wd = repo, stdout = "", stderr = "2>&1",
+                         error_on_status = FALSE)
+  if (check$status != 0L) return(check$status)
   message(sprintf("%d epigenomes; jobs=%d, cores per E-step=%d; holdout=%s",
                   length(selected), opts$jobs, opts$cores, paste(opts$holdout, collapse = ",")))
   start_fit <- function(id) {
