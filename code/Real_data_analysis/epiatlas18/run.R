@@ -6,8 +6,8 @@ cohort_hash <- "43d0156e451d55d939e67e3783acfbf187a11c5b65da292aec6ef7ef6c693498
 sha256 <- function(x) digest::digest(x, algo = "sha256", serialize = FALSE)
 
 parse_options <- function(args, repo) {
-  opts <- list(data = file.path(repo, "data/epiatlas_local"), results = file.path(repo, "results/epiatlas18"),
-               jobs = 4L, cores = 4L, sample = character(), holdout = c("chr3", "chr11", "chr19"))
+  opts <- list(data = file.path(repo, "data/epiatlas_local"), results = file.path(repo, "results/epiatlas18_all23"),
+               jobs = 4L, cores = 4L, sample = character())
   # Support both --jobs 6 and --jobs=6, plus lists such as --sample ID1 ID2.
   args <- unlist(lapply(args, function(s) {
     if (grepl("^--[^=]+=", s)) c(sub("=.*$", "", s), sub("^[^=]*=", "", s)) else s
@@ -20,15 +20,13 @@ parse_options <- function(args, repo) {
     name <- substring(args[j], 3L)
     if (!name %in% names(opts) || end <= j + 1L) stop("Unknown or empty option: ", args[j])
     value <- args[(j + 1L):(end - 1L)]
-    if (!name %in% c("sample", "holdout") && length(value) != 1L) stop("Expected one value for ", args[j])
+    if (name != "sample" && length(value) != 1L) stop("Expected one value for ", args[j])
     if (name %in% c("jobs", "cores")) {
       if (!grepl("^[1-9][0-9]*$", value) || is.na(suppressWarnings(as.integer(value)))) stop("Invalid ", name)
       value <- as.integer(value)
     }
     opts[[name]] <- value
   }
-  if (anyDuplicated(opts$holdout) || !all(opts$holdout %in% chromosomes) ||
-      length(opts$holdout) >= length(chromosomes)) stop("Choose distinct held-out chromosomes and keep training data.")
   opts
 }
 
@@ -50,24 +48,15 @@ read_manifest <- function(data) {
   })
 }
 
-method_key <- function(repo, holdout, legacy_header = FALSE) {
+method_key <- function(repo) {
   funcs <- file.path(repo, "code/Functions")
   fit <- file.path(repo, "code/Real_data_analysis/epiatlas18/fit_sample.R")
   paths <- sort(c(fit, list.files(funcs, "[.]R$", full.names = TRUE),
                   file.path(funcs, "chromhmm110", c("ChromHMM_parallel.jar", "ExportInformation.class"))),
                 method = "radix")
-  buf <- charToRaw(paste(holdout, collapse = ","))
+  buf <- charToRaw(paste(chromosomes, collapse = ","))
   for (p in paths) {
-    bytes <- readBin(p, "raw", n = file.size(p))
-    if (legacy_header && p == fit) {
-      # The launcher rename changed only this comment. Preserve the original byte
-      # signature (including LF/CRLF) when reopening an existing run.
-      header_end <- match(as.raw(10), bytes) - 1L
-      if (bytes[header_end] == as.raw(13)) header_end <- header_end - 1L
-      old <- "# Called by run.py from the CHMMs repository root. One R process fits one epigenome."
-      bytes <- c(charToRaw(old), bytes[-seq_len(header_end)])
-    }
-    buf <- c(buf, charToRaw(basename(p)), as.raw(0), digest::digest(bytes, "sha256", serialize = FALSE, raw = TRUE))
+    buf <- c(buf, charToRaw(basename(p)), as.raw(0), digest::digest(file = p, algo = "sha256", raw = TRUE))
   }
   sha256(buf)
 }
@@ -81,13 +70,11 @@ run_batch <- function(repo, opts, fit, rscript, flock) {
     if (anyDuplicated(selected) || !all(selected %in% names(manifest)) ||
         !all(opts$sample == selected | opts$sample == versions[selected])) stop("Unknown or duplicate sample ID.")
   }
-  method <- method_key(repo, opts$holdout)
+  method <- method_key(repo)
   keyfile <- file.path(opts$results, "analysis.key")
   if (file.exists(keyfile)) {
-    saved <- readLines(keyfile)
-    if (!identical(saved, method) && !identical(saved, method_key(repo, opts$holdout, TRUE)))
-      stop("Different model code or chromosome split. Choose a new --results directory.")
-    method <- saved
+    if (!identical(readLines(keyfile), method))
+      stop("Different model code or training data configuration. Choose a new --results directory.")
   } else {
     staged <- tempfile(tmpdir = opts$results)
     writeLines(method, staged)
@@ -98,8 +85,8 @@ run_batch <- function(repo, opts, fit, rscript, flock) {
   check <- processx::run(rscript, c(fit, "--check"), wd = repo, stdout = "", stderr = "2>&1",
                          error_on_status = FALSE)
   if (check$status != 0L) return(check$status)
-  message(sprintf("%d epigenomes; jobs=%d, cores per E-step=%d; holdout=%s",
-                  length(selected), opts$jobs, opts$cores, paste(opts$holdout, collapse = ",")))
+  message(sprintf("%d epigenomes; jobs=%d, workers per E-step=%d; training on chr1-22 and chrX",
+                  length(selected), opts$jobs, min(opts$cores, length(chromosomes))))
   start_fit <- function(id) {
     x <- manifest[[id]]
     version <- versions[[id]]
@@ -116,7 +103,7 @@ run_batch <- function(repo, opts, fit, rscript, flock) {
     if (file.exists(saved) && !identical(readLines(saved), key)) stop("Checkpoint differs. Choose a new --results directory.")
     if (file.exists(saved) && file.exists(file.path(out, "summary.tsv"))) return(NULL)
     processx::process$new(flock, c("-n", "-F", file.path(out, ".fit.lock"), rscript, fit,
-                                   input, out, key, opts$cores, paste(opts$holdout, collapse = ",")),
+                                   input, out, key, opts$cores),
                           wd = repo, stdout = file.path(out, "fit.log"), stderr = "2>&1", cleanup_tree = TRUE)
   }
   active <- list()
@@ -166,7 +153,8 @@ run_batch <- function(repo, opts, fit, rscript, flock) {
 main <- function(args) {
   if ("--help" %in% args || "-h" %in% args) {
     cat("Rscript code/Real_data_analysis/epiatlas18/run.R [--jobs 4] [--cores 4]\n",
-        "  [--sample ID ...] [--holdout chr3 chr11 chr19] [--data DIR] [--results DIR]\n", sep = "")
+        "  [--sample ID ...] [--data DIR] [--results DIR]\n",
+        "Fits all 23 chromosomes per epigenome. Default output: results/epiatlas18_all23\n", sep = "")
     return(0L)
   }
   script <- normalizePath(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1]), winslash = "/")

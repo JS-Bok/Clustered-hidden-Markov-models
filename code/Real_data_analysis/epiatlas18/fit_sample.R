@@ -8,12 +8,11 @@ if (identical(args, "--check")) {
   .roadmap_java()
   quit(status = 0L)
 }
-stopifnot(length(args) == 5L)
+stopifnot(length(args) == 4L)
 input <- args[1L]
 out <- args[2L]
 key <- args[3L]
 cores <- as.integer(args[4L])
-held_out <- strsplit(args[5L], ",", fixed = TRUE)[[1L]]
 
 atomic_write <- function(path, writer) {
   tmp <- tempfile(tmpdir = dirname(path))
@@ -28,12 +27,10 @@ write_table <- function(x, path) atomic_write(path, function(tmp)
 info <- .roadmap_headers(input, basename(input))
 expected <- paste0("chr", c(1:22, "X"))
 marks <- c("H3K27ac", "H3K27me3", "H3K36me3", "H3K4me1", "H3K4me3", "H3K9me3")
-stopifnot(identical(names(info$files), expected), setequal(info$marks, marks),
-          !anyDuplicated(held_out), length(held_out) > 0L, all(held_out %in% expected),
-          length(held_out) < length(expected), cores >= 1L)
+stopifnot(identical(names(info$files), expected), setequal(info$marks, marks), cores >= 1L)
 keyfile <- file.path(out, "run.key")
 if (file.exists(keyfile)) {
-  if (!identical(readLines(keyfile), key)) stop("Input, split or code changed. Choose a new --results directory.")
+  if (!identical(readLines(keyfile), key)) stop("Input or model code changed. Choose a new --results directory.")
 } else {
   atomic_write(keyfile, function(tmp) writeLines(key, tmp))
 }
@@ -63,19 +60,8 @@ diagnostics <- function(tol) list(iterations = diag_state$checks + 1L,
   relative_change = diag_state$change, converged = isTRUE(diag_state$change <= tol),
   last_admm_steps = diag_state$last_admm_steps)
 
-train <- setdiff(expected, held_out)
-training_inputs <- function() {
-  stage <- tempfile("epiatlas-train-")
-  if (!dir.create(stage)) stop("Cannot create training input directory.")
-  on.exit(unlink(stage, recursive = TRUE))
-  f <- normalizePath(info$files[train])
-  dest <- file.path(stage, basename(f))
-  # tmpdir can be on a separate filesystem from the data.
-  if (!all(file.copy(f, dest))) stop("Could not stage training chromosomes.")
-  chromhmm_initialize(stage, n_states = 18L, sample = info$sample)
-}
-init <- training_inputs()
-stopifnot(identical(names(init$y), train))
+init <- chromhmm_initialize(input, n_states = 18L, sample = info$sample)
+stopifnot(identical(names(init$y), expected))
 y <- init$y
 init$y <- NULL
 hmm_file <- file.path(out, "HMM18.rds")
@@ -131,18 +117,6 @@ g <- length(groups)
 chmm$fit_status <- if (fallback) "hmm_fallback" else if (g < 18L) "clustered" else "no_fusion"
 save_fit(chmm, file.path(out, "CHMM18.rds"))
 
-# Score each independent held-out chromosome with the stationary initial law.
-score_chr <- function(chr) {
-  con <- gzfile(info$files[[chr]], "rt")
-  on.exit(close(con))
-  vals <- scan(con, what = integer(), skip = 2L, quiet = TRUE)
-  stopifnot(length(vals) > 0L, length(vals) %% 6L == 0L, all(vals %in% 0:2))
-  obs <- matrix(vals, ncol = 6L, byrow = TRUE, dimnames = list(NULL, info$marks))
-  score <- function(model) mLHf(list(obs), model$transition, "mvbern", model$par)
-  data.frame(chromosome = chr, bins = nrow(obs), hmm_loglik = score(hmm), chmm_loglik = score(chmm))
-}
-test <- do.call(rbind, lapply(held_out, score_chr))
-write_table(test, file.path(out, "validation.tsv"))
 group_id <- integer(18L)
 for (j in seq_along(groups)) group_id[groups[[j]]] <- j
 emissions <- function(model) {
@@ -158,9 +132,7 @@ write_table(data.frame(i = ij[, 1], j = ij[, 2], hmm_l2 = distances(hmm$transiti
   chmm_l2 = distances(chmm$transition)), file.path(out, "row_distances.tsv"))
 summary <- data.frame(sample = info$sample, status = chmm$fit_status, groups = g,
   lambda = chmm$Lambda, hmm_train_BIC = hmm$BIC, chmm_train_BIC = chmm$BIC,
-  train_bins = sum(vapply(y, nrow, integer(1))), test_bins = sum(test$bins),
-  test_chromosomes = paste(held_out, collapse = ","), hmm_test_ll_bin = sum(test$hmm_loglik) / sum(test$bins),
-  chmm_test_ll_bin = sum(test$chmm_loglik) / sum(test$bins), hmm_converged = hmm$diagnostics$converged,
+  train_chromosomes = length(y), train_bins = sum(vapply(y, nrow, integer(1))),
+  hmm_train_loglik = hmm$LH, chmm_train_loglik = chmm$LH, hmm_converged = hmm$diagnostics$converged,
   chmm_converged = if (fallback) NA else chmm$diagnostics$converged)
-summary$delta_test_ll_bin <- summary$chmm_test_ll_bin - summary$hmm_test_ll_bin
 write_table(summary, file.path(out, "summary.tsv")) # Published last; sample is complete.
