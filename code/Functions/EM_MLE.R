@@ -5,7 +5,8 @@
 # y is a list of data, the matrix with a size (length of data) * (dimension of data).
 # A is a initial transition matrix.
 # initial_pi optionally sets the start distribution for the first E-step of each sequence.
-# Estep_parallel_core sets the maximum number of sequence-level E-step workers (default 1).
+# parallel_core sets the shared E-step and likelihood worker count (default 1).
+# Existing calls using Estep_parallel_core supply its default value.
 # dist_class is a distribution class of emission probability.
 # parameter is a parameter of the emission distribution.
 # tol is a tolerance of the relative error of log-likelihood.
@@ -22,8 +23,9 @@ source("code/Functions/Auxiliary_Functions.R")
 
 #### EM for MLE ####
 EM_MLE <- function(y,A=NULL,dist_class,parameter=NULL, tol=em_mle_control$tol, m=NULL,
-                   max_step=em_mle_control$max_step, initial_pi=NULL, Estep_parallel_core=1L){
-  workers <- em_estep_cluster(Estep_parallel_core, y)
+                   max_step=em_mle_control$max_step, initial_pi=NULL, Estep_parallel_core=1L,
+                   parallel_core=Estep_parallel_core){
+  workers <- em_estep_cluster(parallel_core, y, dist_class)
   if (!is.null(workers)) on.exit(parallel::stopCluster(workers))
   em_mle_fit(y, A, dist_class, parameter, tol, m, max_step, initial_pi, workers)
 }
@@ -235,7 +237,7 @@ em_mle_fit <- function(y, A, dist_class, parameter, tol, m, max_step, initial_pi
     
     # prob_prev <- lapply(y, em_prob_mat, x=x, dist_class=dist_class, parameter=parameter)
     prob_prev <- em_prob_cache(y, x, dist_class, parameter, patterns)
-    LH <- mLHf(y, A, dist_class, parameter, prob_prev)/tot_time
+    LH <- mLHf(y, A, dist_class, parameter, prob_prev, x=x, workers=workers)/tot_time
     setTxtProgressBar(pb, 6)
     cat(paste(" Scaled Likelihood: ", LH, "                        ", sep = " "))
     close(pb)
@@ -278,7 +280,8 @@ em_mle_fit <- function(y, A, dist_class, parameter, tol, m, max_step, initial_pi
     transition = cf(BWHMM_new$transition)$rc_trans,
     par = BWHMM_new$par,
     # LH = mLHf(y, cf(BWHMM_new$transition)$rc_trans, BWHMM_new$dist_c, BWHMM_new$par),
-    LH = mLHf(y, cf(BWHMM_new$transition)$rc_trans, dist_class, BWHMM_new$par, BWHMM_new$prob_prev),
+    LH = mLHf(y, cf(BWHMM_new$transition)$rc_trans, dist_class, BWHMM_new$par, BWHMM_new$prob_prev,
+              workers=workers),
     dist_class = BWHMM_new$dist_c,
     time = End_time - Start_time
   )

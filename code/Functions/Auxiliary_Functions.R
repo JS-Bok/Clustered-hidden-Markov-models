@@ -342,10 +342,10 @@ TFPN <- function(TI, EI){
 # dist_class is a distribution class,
 # parameter is a parameter for emission probability, 
 # and if there is a prob_prev, a pre-calculated probability distribution, we use them.
-LHf <- function(y, A, dist_class, parameter, prob_prev=NULL, x=NULL) {
+LHf <- function(y, A, dist_class, parameter, prob_prev=NULL, x=NULL, parallel_core=1L) {
   if (dist_class == "mvbern") {
     cached <- if (is.null(prob_prev) || inherits(prob_prev, "chmm_bern_cache")) prob_prev else list(prob_prev)
-    return(mLHf(list(y), A, dist_class, parameter, cached, x))
+    return(mLHf(list(y), A, dist_class, parameter, cached, x, parallel_core=parallel_core))
   }
   if (is.null(x)){
     x <- stationary_dist(A)
@@ -360,42 +360,57 @@ LHf <- function(y, A, dist_class, parameter, prob_prev=NULL, x=NULL) {
   return(LH)
 }
 
-# mLHf is a Likelihood function for multiple data
-mLHf <- function(y, A, dist_class, parameter, prob_prev=NULL, x=NULL){
+# Score one sequence. Only its own observations, emission matrix, or pattern IDs
+# travel to the worker. The small Bernoulli emission table is shared.
+em_sequence_loglik <- function(input, A, prior, dist_class, parameter, cached,
+                               emission, log_emission, shift) {
   if (dist_class == "mvbern") {
-    if (is.null(x)) x <- stationary_dist(A)
-    if (!is.list(y)) y <- list(y)
-    if (is.null(prob_prev)) prob_prev <- em_prob_cache(y, x, dist_class, parameter)
-    if (inherits(prob_prev, "chmm_bern_cache")) {
-      cache <- prob_prev
-      return(sum(vapply(cache$ids, function(id) {
-        ll <- em_sequence_fb(A, x, cache$value, id, FALSE, cache$log_value)$ll
-        ll + sum(cache$shift[id])
-      }, numeric(1))))
-    }
-    return(sum(vapply(prob_prev, function(E) {
-      em_sequence_fb(A, x, E, seq_len(ncol(E)), FALSE)$ll
-    }, numeric(1))))
+    if (is.null(emission))
+      return(em_sequence_fb(A, prior, input, seq_len(ncol(input)), FALSE)$ll)
+    ll <- em_sequence_fb(A, prior, emission, input, FALSE, log_emission)$ll
+    return(ll + sum(shift[input]))
   }
-  LH <- 0
-  
-  junk_func <- function(junk) {LHf(junk, A, dist_class, parameter,x=x)}
-  if (is.null(prob_prev)){
-    junk_func <- function(junk) {LHf(junk, A, dist_class, parameter,x=x)}
-    mLH <- Reduce('+', lapply(y, junk_func))
+  if (cached) return(LHf(NULL, A, dist_class, parameter, prob_prev=input, x=prior))
+  LHf(input, A, dist_class, parameter, x=prior)
+}
+
+# Sum independent sequence log-likelihoods in input order. Standalone calls
+# own their pool. EM passes its open pool through workers for the whole fit.
+mLHf <- function(y, A, dist_class, parameter, prob_prev=NULL, x=NULL,
+                 parallel_core=1L, workers=NULL) {
+  if (!is.list(y)) y <- if (dist_class == "mvbern") list(y) else as.list(y)
+  if (is.null(x)) x <- stationary_dist(A)
+  if (is.null(workers)) {
+    workers <- em_estep_cluster(parallel_core, y, dist_class)
+    if (!is.null(workers)) on.exit(parallel::stopCluster(workers))
+  }
+  if (dist_class == "mvbern" && is.null(prob_prev))
+    prob_prev <- em_prob_cache(y, x, dist_class, parameter)
+
+  emission <- log_emission <- shift <- NULL
+  cached <- !is.null(prob_prev)
+  if (inherits(prob_prev, "chmm_bern_cache")) {
+    inputs <- prob_prev$ids
+    emission <- prob_prev$value
+    log_emission <- prob_prev$log_value
+    shift <- prob_prev$shift
   } else {
-    junk_func <- function(junk1,junk2) {LHf(junk1, A, dist_class, parameter , junk2,x=x)}
-    mLH <- Reduce('+', mapply(junk_func, junk1=y, junk2=prob_prev, SIMPLIFY = FALSE))
+    inputs <- if (cached) prob_prev else y
   }
-  
-  return( mLH )
+  apply_sequences <- if (is.null(workers)) lapply else
+    function(X, FUN, ...) parallel::parLapplyLB(workers, X, FUN, ...)
+  scores <- apply_sequences(inputs, em_sequence_loglik, A=A, prior=x,
+                            dist_class=dist_class, parameter=parameter, cached=cached,
+                            emission=emission, log_emission=log_emission, shift=shift)
+  if (dist_class == "mvbern") return(sum(unlist(scores, use.names=FALSE)))
+  Reduce(`+`, scores)
 }
 
 
 
 #### BIC score function ####
 # iLH is a pre-calculated log-likelihood
-BICscore <- function(y, A, dist_class, parameter, iLH=NULL){
+BICscore <- function(y, A, dist_class, parameter, iLH=NULL, parallel_core=1L, workers=NULL){
   # if (dist_class == 'mvnorm'){
   #   x <- stationary_dist(A)
   #   n <- length(unlist(y))/ncol(y[[1]])
@@ -411,7 +426,8 @@ BICscore <- function(y, A, dist_class, parameter, iLH=NULL){
   # n <- length(unlist(y))
   n <- em_sample_size(y, dist_class)
   cf_A <- cf(A)
-  if (is.null(iLH)){  LH <- mLHf(y, cf_A$rc_trans, dist_class, parameter) }
+  if (is.null(iLH)){  LH <- mLHf(y, cf_A$rc_trans, dist_class, parameter,
+                                 parallel_core=parallel_core, workers=workers) }
   else{LH <- iLH}
   clust_ind <- length(cf_A$index)
   df <-length(unlist(parameter)) + clust_ind * (ncol(A) - 1)

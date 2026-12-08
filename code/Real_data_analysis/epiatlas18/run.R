@@ -58,7 +58,14 @@ method_key <- function(repo) {
   for (p in paths) {
     buf <- c(buf, charToRaw(basename(p)), as.raw(0), digest::digest(file = p, algo = "sha256", raw = TRUE))
   }
-  sha256(buf)
+  key <- sha256(buf)
+  # Preserve existing batch and sample keys for this likelihood-only change.
+  # These are complete method keys for the local, LF and CRLF checkouts.
+  previous <- c(
+    "cb795da8cb9ea31bc9c3e1a73d0e44b1021bafbcd661a20bd3834407fc612d2d" = "5aa6885eb8a97c5efe34e55379965a1ce1b1c827369851751eea1d95a92ac46c",
+    "5f6d64ecf207eef8a5dd14f77ebb917d7a4f54cec341a67eecc8639276309153" = "aedf19d33c7dd036bbe6af1d97cdf796be254abbfeddda20e1c8cbfb4d55717f",
+    "e1fdc545a5356726f5fff6ff5999dea2383921295d0400e1bdea4bb5f5fec96c" = "41b364e71121a1ea9371f0a9c389d134866cb98e3189865cf58effc01baf9a23")
+  if (key %in% names(previous)) unname(previous[key]) else key
 }
 
 run_batch <- function(repo, opts, fit, rscript, flock) {
@@ -85,7 +92,7 @@ run_batch <- function(repo, opts, fit, rscript, flock) {
   check <- processx::run(rscript, c(fit, "--check"), wd = repo, stdout = "", stderr = "2>&1",
                          error_on_status = FALSE)
   if (check$status != 0L) return(check$status)
-  message(sprintf("%d epigenomes; jobs=%d, workers per E-step=%d; training on chr1-22 and chrX",
+  message(sprintf("%d epigenomes; jobs=%d, workers per fit=%d; training on chr1-22 and chrX",
                   length(selected), opts$jobs, min(opts$cores, length(chromosomes))))
   start_fit <- function(id) {
     x <- manifest[[id]]

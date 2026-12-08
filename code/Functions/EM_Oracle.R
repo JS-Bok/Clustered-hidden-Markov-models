@@ -30,10 +30,13 @@ EM_Oracle <- function(
     parameter = NULL,
     tol = 1e-6,
     m = NULL,
-    max_iter = 1000
+    max_iter = 1000,
+    parallel_core = 1L
 ){
   
   if (!is.list(y)) y <- list(y)
+  workers <- em_estep_cluster(parallel_core, y, dist_class)
+  if (!is.null(workers)) on.exit(parallel::stopCluster(workers))
   patterns <- if (dist_class == "mvbern") bern_patterns(y)
   if (is.null(m)) m <- nrow(A_true)
   
@@ -266,7 +269,7 @@ EM_Oracle <- function(
     setTxtProgressBar(pb, 1)
     if (is.null(prob_prev)) prob_prev <- em_prob_cache(y, x, dist_class, parameter, patterns)
     setTxtProgressBar(pb, 2)
-    stats <- em_expectations(y, A, x, prob_prev, patterns)
+    stats <- em_expectations(y, A, x, prob_prev, patterns, workers)
     setTxtProgressBar(pb, 3)
     parameter <- em_emission_update(y, stats, dist_class, parameter, patterns)
     U <- stats$start
@@ -381,7 +384,7 @@ EM_Oracle <- function(
     
     # prob_prev <- lapply(y, em_prob_mat, x = x, dist_class = dist_class, parameter = parameter)
     prob_prev <- em_prob_cache(y, x, dist_class, parameter, patterns)
-    LH <- mLHf(y, A, dist_class, parameter, prob_prev) / tot_time
+    LH <- mLHf(y, A, dist_class, parameter, prob_prev, x=x, workers=workers) / tot_time
     
     setTxtProgressBar(pb, 6)
     cat(paste(" Scaled Likelihood: ", LH, "                        ", sep = " "))
@@ -421,7 +424,8 @@ EM_Oracle <- function(
     transition = cf(BWHMM_new$transition)$rc_trans,
     par = BWHMM_new$par,
     # LH = mLHf(y, cf(BWHMM_new$transition)$rc_trans, BWHMM_new$dist_c, BWHMM_new$par),
-    LH = mLHf(y, cf(BWHMM_new$transition)$rc_trans, dist_class, BWHMM_new$par, BWHMM_new$prob_prev),
+    LH = mLHf(y, cf(BWHMM_new$transition)$rc_trans, dist_class, BWHMM_new$par, BWHMM_new$prob_prev,
+              workers=workers),
     dist_class = BWHMM_new$dist_c,
     time = End_time - Start_time
   )

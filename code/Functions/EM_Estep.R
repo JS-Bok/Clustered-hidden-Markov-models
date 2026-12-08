@@ -186,18 +186,20 @@ em_sequence_fb <- function(A, x, E, id, expectations, log_E = NULL, block = 1024
 }
 
 # A fit owns its workers for all EM iterations (and all lambdas in a grid).
-em_estep_cluster <- function(Estep_parallel_core, y) {
+em_estep_cluster <- function(Estep_parallel_core, y, dist_class = NULL) {
   cores <- Estep_parallel_core
   if (!is.numeric(cores) || length(cores) != 1L || !is.null(dim(cores)) ||
       !is.finite(cores) || cores < 1 || cores != floor(cores) || cores > .Machine$integer.max)
-    stop("Estep_parallel_core must be a positive integer.")
+    stop("parallel_core (Estep_parallel_core) must be a positive integer.")
   n <- min(cores, if (is.list(y)) length(y) else 1L)
   if (n <= 1L) return(NULL)
   workers <- parallel::makePSOCKcluster(n, rscript_args = "--vanilla")
   initialized <- FALSE
   on.exit(if (!initialized) parallel::stopCluster(workers))
-  parallel::clusterExport(workers, c("em_sequence_fb", "em_log_fb"),
-                          envir = environment(em_estep_cluster))
+  exports <- c("em_sequence_fb", "em_log_fb")
+  if (!is.null(dist_class) && dist_class != "mvbern")
+    exports <- c(exports, "LHf", "Log_f_algorithm", "logsum", "em_prob_mat", "mvnorm_inv", "inv_svd")
+  parallel::clusterExport(workers, exports, envir = environment(em_estep_cluster))
   initialized <- TRUE
   workers
 }

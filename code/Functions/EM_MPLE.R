@@ -9,7 +9,8 @@
 # tol is a tolerance of the relative error of log-likelihood.
 # m is a number of hidden state.
 # initial_pi is used only when fitting the initial ordinary HMM.
-# Estep_parallel_core sets the maximum number of sequence-level E-step workers (default 1).
+# parallel_core sets the shared E-step and likelihood worker count (default 1).
+# Existing calls using Estep_parallel_core supply its default value.
 # Lambda_vec is a ordered vector of penalty parameters that will be compared with BIC.
 
 ### Output elements ###
@@ -27,8 +28,8 @@ source("code/Functions/EM_MLE.R")
 #### EM for MPLE ####
 EM_MPLE_singleLambda <- function(y,A=NULL,dist_class,parameter=NULL,Lambda, tol=em_mple_control$tol,
                                  max_step=em_mple_control$max_step,m=NULL, return_y=TRUE, penalty_type,
-                                 Estep_parallel_core=1L){
-  workers <- em_estep_cluster(Estep_parallel_core, y)
+                                 Estep_parallel_core=1L, parallel_core=Estep_parallel_core){
+  workers <- em_estep_cluster(parallel_core, y, dist_class)
   if (!is.null(workers)) on.exit(parallel::stopCluster(workers))
   em_mple_lambda_fit(y, A, dist_class, parameter, Lambda, tol, max_step, m, return_y, penalty_type, workers)
 }
@@ -235,7 +236,7 @@ em_mple_lambda_fit <- function(y, A, dist_class, parameter, Lambda, tol, max_ste
     ### calculate Likelihood ###
     # prob_prev <- lapply(y, em_prob_mat, x=x, dist_class=dist_class, parameter=parameter)
     prob_prev <- em_prob_cache(y, x, dist_class, parameter, patterns)
-    LH <- mLHf(y, A, dist_class, parameter, prob_prev)/tot_time
+    LH <- mLHf(y, A, dist_class, parameter, prob_prev, x=x, workers=workers)/tot_time
     pLH <- LH - update$penalty
     setTxtProgressBar(pb, 6)
     cat(paste(" Scaled Likelihood: ", LH, ", Penalized Likelihood: ", pLH, sep = " "))
@@ -290,7 +291,7 @@ em_mple_lambda_fit <- function(y, A, dist_class, parameter, Lambda, tol, max_ste
   # PSHMM_new$BIC <- BICscore(y, A, 
   #                           PSHMM_new$dist_c, 
   #                           PSHMM_new$par)
-  final_LH <- mLHf(y, A, dist_class, PSHMM_new$par, PSHMM_new$prob_prev)
+  final_LH <- mLHf(y, A, dist_class, PSHMM_new$par, PSHMM_new$prob_prev, workers=workers)
   PSHMM_new$BIC <- BICscore(y, A, dist_class, PSHMM_new$par, iLH = final_LH)
   End_time <- Sys.time()
   output <- list(
@@ -331,8 +332,8 @@ EM_MPLE <- function(y,
                     penalty_type = "group_fused_scad",
                     initial_hmm = FALSE,
                     initial_pi = NULL,
-                    Estep_parallel_core = 1L){
-  workers <- em_estep_cluster(Estep_parallel_core, y)
+                    Estep_parallel_core = 1L, parallel_core = Estep_parallel_core){
+  workers <- em_estep_cluster(parallel_core, y, dist_class)
   if (!is.null(workers)) on.exit(parallel::stopCluster(workers))
   if(!all(c("LH", "par", "transition") %in% names(initial_hmm))){
     initial_hmm <- em_mle_fit(y, A, dist_class, parameter, em_mle_control$tol, m,
@@ -353,7 +354,7 @@ EM_MPLE <- function(y,
   
   initial_hmm$BIC <- BICscore(y, initial_hmm$transition, 
                               initial_hmm$dist_class, 
-                              initial_hmm$par)
+                              initial_hmm$par, workers=workers)
   
   initial_hmm$Lambda <- 0
   CHMM_result <- NULL
@@ -405,9 +406,9 @@ EM_MPLE_SaveAllLambda <- function(y,
                             penalty_type = "group_fused_scad",
                             initial_hmm = FALSE,
                             initial_pi = NULL,
-                            Estep_parallel_core = 1L
+                            Estep_parallel_core = 1L, parallel_core = Estep_parallel_core
 ){
-  workers <- em_estep_cluster(Estep_parallel_core, y)
+  workers <- em_estep_cluster(parallel_core, y, dist_class)
   if (!is.null(workers)) on.exit(parallel::stopCluster(workers))
   if(!all(c("LH", "par", "transition") %in% names(initial_hmm))){
     initial_hmm <- em_mle_fit(y, A, dist_class, parameter, em_mle_control$tol, m,
@@ -431,7 +432,7 @@ EM_MPLE_SaveAllLambda <- function(y,
   
   initial_hmm$BIC <- BICscore(y, initial_hmm$transition, 
                               initial_hmm$dist_class, 
-                              initial_hmm$par)
+                              initial_hmm$par, workers=workers)
   
   initial_hmm$Lambda <- 0
   for (lam in Lambda_vec) {
