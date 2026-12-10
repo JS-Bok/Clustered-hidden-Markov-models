@@ -1,5 +1,5 @@
 # From the CHMMs root: Rscript code/Real_data_analysis/epiatlas18/run_patterns.R --jobs 6 --cores 8
-positive_coverage <- 0.995
+positive_coverage <- 0.999
 uniform_weight <- 0.02
 emission_on <- 0.90
 emission_off <- 0.01
