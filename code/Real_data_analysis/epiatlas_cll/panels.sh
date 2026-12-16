@@ -8,7 +8,7 @@ panels=(PT37 PTR60 PTE96)
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 
 usage() {
-  echo "Usage: bash $scripts/panels.sh {status|check|stop-old|switch [cores]|start [cores]|init PANEL|fit PANEL [cores]}" >&2
+  echo "Usage: bash $scripts/panels.sh {status|check|stop-old|switch [cores]|start [cores]|recover [cores]|init PANEL|fit PANEL [cores]}" >&2
   echo "PANEL: PT37, PTR60 or PTE96. Default 23 workers per fit." >&2
   exit 2
 }
@@ -116,12 +116,13 @@ case "${1:-}" in
     (( $# == 1 )) || usage
     queues stop-old
     ;;
-  start|switch)
+  start|switch|recover)
     (( $# <= 2 )) || usage
     cores=${2:-23}
     check_cores "$cores"
     check_inputs
     if [[ $1 == switch ]]; then queues stop-old; fi
+    if [[ $1 == recover ]]; then queues recover; fi
     queues idle
     start_panels "$cores"
     ;;

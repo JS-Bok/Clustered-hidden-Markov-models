@@ -28,6 +28,27 @@ bash "$p" check && bash "$p" stop-old && bash "$p" start 23
 
 `stop-old`만 호출하면 두 배치를 중단하고 CLL은 새로 시작하지 않는다. 데이터 검사에서 파일 오류가 있는 경우에만 `bash code/Real_data_analysis/epiatlas_cll/run.sh download`로 원본을 점검하고 빠진 파일을 복구한다.
 
+## 전환 중 시료 잠금이 남았을 때
+
+`Still exiting: []`는 추적한 실행기와 자손이 종료되었다는 뜻이다. 분리된 R 워커가 잠금을 이어받았을 수 있다. `.fit.lock` 파일은 지우지 않는다. 파일이 존재해도 실제 잠금이 풀리면 시작할 수 있다.
+
+```bash
+p=code/Real_data_analysis/epiatlas_cll/panels.sh
+bash "$p" status
+bash "$p" start 23
+```
+
+`start 23`은 기존 작업에 신호를 보내지 않는다. 실행기와 잠금이 모두 사라지면 새 작업을 시작한다. 잠금이 남아 있으면 두 배치의 바쁜 시료를 모두 표시한다. 각 시료 아래에서 파일을 열고 있는 같은 사용자의 PID, 부모 PID, 프로세스 상태 및 종류를 확인한다.
+
+모든 잠금이 `orphan candidate`로 표시된 경우에만 다음 명령을 선택할 수 있다.
+
+```bash
+bash "$p" recover 23
+bash "$p" status
+```
+
+`recover 23`은 기존 실행기와 배치 잠금이 없고, 종료된 시료 작업에서 잠금을 이어받은 R 보조 프로세스만 확인될 때 해당 프로세스에 SIGTERM을 보낸다. 사용자, 저장소, 시료별 잠금 파일, 원래 잠금 보유 PID의 종료, 부모 PID 1과 PSOCK 또는 renv 보조 프로세스의 실행 인자를 확인하고, PID 재사용을 피하기 위해 pidfd를 사용한다. 모든 잠금이 해제되어야 새 작업을 시작한다. `diagnostic only`가 있거나 소유자를 확인할 수 없으면 자동 정리하지 않는다. 이때는 `status` 출력으로 원인을 확인한다. 일반 `switch`, `start`, `status`는 이 추가 종료 절차를 실행하지 않는다.
+
 ## 학습 구성과 확인
 
 | 작업 | 표지 | 관측 차원 | 양성 패턴 + 배경 | 로그 | 결과 폴더 |
