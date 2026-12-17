@@ -131,6 +131,47 @@ em_log_fb <- function(A, x, log_em, id, expectations) {
   list(ll = ll, U = gamma, V = V)
 }
 
+# Build only when a centred log-emission table is used. The R fallback keeps
+# standalone use possible when the compiler or native module is unavailable.
+em_fb_backend <- local({
+  # Pass the source text to Rcpp so the build only uses temporary paths,
+  # even when the repository path cannot be represented in the current locale.
+  file <- "code/Functions/EM_FB.cpp"
+  cpp <- if (file.exists(file)) paste(readLines(file, warn = FALSE), collapse = "\n")
+  backend <- NULL
+  function() {
+    if (is.null(backend)) {
+      backend <<- tryCatch({
+        ns <- new.env(parent = globalenv())
+        if (is.null(cpp)) stop("Cannot read ", file)
+        info <- Rcpp::sourceCpp(code = cpp, env = ns, embeddedR = FALSE)
+        script <- file.path(info$buildDirectory, paste0(basename(info$cppSourcePath), ".R"))
+        stopifnot(is.function(ns$em_fb_hybrid_cpp), file.exists(script))
+        list(run = ns$em_fb_hybrid_cpp, script = script, lib = dirname(find.package("Rcpp")))
+      }, error = function(e) {
+        warning("Using the R forward-backward implementation: ", conditionMessage(e))
+        list(run = NULL)
+      })
+    }
+    backend
+  }
+})
+
+# PSOCK processes cannot share native pointers. Load the master's compiled
+# library via the generated Rcpp binding, once per local worker, without a build.
+em_fb_worker <- function(script, lib) {
+  ns <- new.env(parent = globalenv())
+  if (!is.null(script)) {
+    loadNamespace("Rcpp", lib.loc = lib)
+    sys.source(script, envir = ns)
+    stopifnot(is.function(ns$em_fb_hybrid_cpp))
+  }
+  # Even a function sourced in a private environment may carry a serialized
+  # (invalid) native pointer. Always pick up the worker's own binding instead.
+  assign(".chmm_worker_fb", list(run = ns$em_fb_hybrid_cpp), envir = globalenv())
+  NULL
+}
+
 # One sequence. Each column of E is an emission profile, indexed by id.
 # Only the forward lattice and the posterior need sequence-length storage.
 em_sequence_fb <- function(A, x, E, id, expectations, log_E = NULL, block = 1024L) {
@@ -139,7 +180,15 @@ em_sequence_fb <- function(A, x, E, id, expectations, log_E = NULL, block = 1024
   k <- length(x)
   if (!n || nrow(E) != k || k != nrow(A)) stop("Inconsistent sequence or state dimensions.")
   log_fallback <- function() em_log_fb(A, x, if (is.null(log_E)) log(E) else log_E, id, expectations)
-  if (!is.null(log_E) && any(is.finite(log_E) & E == 0)) return(log_fallback())
+  if (!is.null(log_E)) {
+    backend <- get0(".chmm_worker_fb", envir = globalenv(), inherits = FALSE)
+    if (is.null(backend)) backend <- em_fb_backend()
+    if (!is.null(backend$run)) return(backend$run(A, x, E, id, expectations, log_E, block))
+    # Do not switch a sequence to log space for patterns it never visits.
+    used <- unique(id)
+    if (any(is.finite(log_E[, used, drop = FALSE]) &
+            E[, used, drop = FALSE] < sqrt(.Machine$double.xmin))) return(log_fallback())
+  }
   At <- t(A)
   f <- x * E[, id[1L]]
   if (expectations) forward <- matrix(0, k, n)
@@ -200,6 +249,10 @@ em_estep_cluster <- function(Estep_parallel_core, y, dist_class = NULL) {
   if (!is.null(dist_class) && dist_class != "mvbern")
     exports <- c(exports, "LHf", "Log_f_algorithm", "logsum", "em_prob_mat", "mvnorm_inv", "inv_svd")
   parallel::clusterExport(workers, exports, envir = environment(em_estep_cluster))
+  if (is.null(dist_class) || dist_class == "mvbern") {
+    backend <- em_fb_backend()
+    parallel::clusterCall(workers, em_fb_worker, backend$script, backend$lib)
+  }
   initialized <- TRUE
   workers
 }
