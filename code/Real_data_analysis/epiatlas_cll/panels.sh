@@ -9,7 +9,8 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREA
 
 usage() {
   echo "Usage: bash $scripts/panels.sh {status|check|stop-old|switch [cores]|start [cores]|recover [cores]|init PANEL|fit PANEL [cores]}" >&2
-  echo "PANEL: PT37, PTR60 or PTE96. Default 23 workers per fit." >&2
+  echo "PANEL: PT37, PTR60, PTE96 or PAE69. Default 23 workers per fit." >&2
+  echo "PAE69 only: bash $scripts/panels.sh {start PAE69 [cores]|check PAE69|status PAE69}" >&2
   exit 2
 }
 check_cores() {
@@ -20,7 +21,9 @@ queues() {
 }
 check_inputs() {
   local cmd
-  for cmd in Rscript flock nohup python3; do
+  local -a required=(Rscript flock nohup)
+  if [[ $driver == "$scripts/panels.R" ]]; then required+=(python3); fi
+  for cmd in "${required[@]}"; do
     command -v "$cmd" >/dev/null || { echo "Missing $cmd" >&2; return 1; }
   done
   mkdir -p logs results
@@ -100,13 +103,43 @@ start_panels() {
   return "$failed"
 }
 
+# PAE69 is opt-in. Do not inspect or start any old queues, or validate other
+# panels' checkpoints, when the user requests this one replacement job.
+if [[ ${2:-} == PAE69 ]]; then
+  driver="$scripts/pae69.R"
+  panels=(PAE69)
+  case "$1" in
+    status)
+      (( $# == 2 )) || usage
+      show_panel PAE69 results/epiatlas_cll13_PAE69
+      exit 0
+      ;;
+    check)
+      (( $# == 2 )) || usage
+      check_inputs
+      exit 0
+      ;;
+    start)
+      (( $# <= 3 )) || usage
+      cores=${3:-23}
+      check_cores "$cores"
+      check_inputs
+      start_panels "$cores"
+      exit 0
+      ;;
+    init|fit) ;;  # Use the normal single-panel lock below.
+    *) usage ;;
+  esac
+fi
+
 case "${1:-}" in
   status)
     (( $# == 1 )) || usage
     queues status
     show_panel PAT61 results/epiatlas_cll13
     for tag in "${panels[@]}"; do show_panel "$tag" "results/epiatlas_cll13_$tag"; done
-    ps -ww -u "$(id -u)" -o pid,ppid,etime,args | awk '/--file=[^ ]*epiatlas_cll\/(panels|fit)\.R / && /--args fit /'
+    show_panel PAE69 results/epiatlas_cll13_PAE69
+    ps -ww -u "$(id -u)" -o pid,ppid,etime,args | awk '/--file=[^ ]*epiatlas_cll\/(panels|fit|pae69)\.R / && /--args fit /'
     ;;
   check)
     (( $# == 1 )) || usage
@@ -128,7 +161,7 @@ case "${1:-}" in
     ;;
   init|fit)
     (( $# >= 2 && $# <= 3 )) || usage
-    case $2 in PT37|PTR60|PTE96) ;; *) usage ;; esac
+    case $2 in PT37|PTR60|PTE96|PAE69) ;; *) usage ;; esac
     cores=${3:-23}
     check_cores "$cores"
     out="results/epiatlas_cll13_$2"
