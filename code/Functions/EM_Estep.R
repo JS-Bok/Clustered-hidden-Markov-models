@@ -1,6 +1,7 @@
 # In mvbern, each sequence is bins x marks. Columns share the same order.
 # 0 and 1 are observed; 2 and NA both mean unobserved.
 bern_patterns <- function(y) {
+  if (inherits(y, "chmm_packed_bern")) return(y)
   if (!is.list(y)) y <- list(y)
   if (!length(y)) stop("Supply at least one sequence.")
   marks <- NCOL(y[[1L]])
@@ -36,6 +37,8 @@ bern_patterns <- function(y) {
 }
 
 bern_initial <- function(patterns, m) {
+  if (inherits(patterns, "chmm_packed_bern"))
+    stop("Supply initial emission probabilities for packed Bernoulli sequences.")
   counts <- Reduce("+", lapply(patterns$ids, tabulate, nbins = nrow(patterns$one)))
   observed <- drop(crossprod(counts, patterns$observed))
   baseline <- (drop(crossprod(counts, patterns$one)) + .5) / (observed + 1)
@@ -49,14 +52,17 @@ bern_initial <- function(patterns, m) {
   })
 }
 
-bern_log_table <- function(patterns, parameter) {
-  d <- ncol(patterns$one)
-  prob <- do.call(rbind, lapply(parameter, function(s) {
+em_bern_probabilities <- function(parameter, d) {
+  do.call(rbind, lapply(parameter, function(s) {
     p <- s$prob
     if (!is.numeric(p) || length(p) != d || any(!is.finite(p) | p < 0 | p > 1))
       stop("Each mvbern state needs one probability in [0, 1] per mark.")
     p
   }))
+}
+
+bern_log_table <- function(patterns, parameter) {
+  prob <- em_bern_probabilities(parameter, ncol(patterns$one))
   zero <- patterns$observed - patterns$one
   yes <- log(prob)
   no <- log1p(-prob)
@@ -72,6 +78,7 @@ bern_log_table <- function(patterns, parameter) {
 }
 
 em_sample_size <- function(y, dist_class) {
+  if (inherits(y, "chmm_packed_bern")) return(attr(y, "bins"))
   if (!is.list(y)) y <- list(y)
   if (dist_class %in% c("mvnorm", "mvbern")) sum(vapply(y, NROW, integer(1)))
   else sum(lengths(y))
@@ -81,6 +88,10 @@ em_prob_cache <- function(y, x, dist_class, parameter, patterns = NULL) {
   if (dist_class != "mvbern") return(lapply(y, em_prob_mat, x = x,
                                            dist_class = dist_class, parameter = parameter))
   if (is.null(patterns)) patterns <- bern_patterns(y)
+  if (inherits(patterns, "chmm_packed_bern")) {
+    prob <- em_bern_probabilities(parameter, attr(patterns, "marks"))
+    return(structure(list(prob = unname(prob)), class = "chmm_packed_cache"))
+  }
   logs <- bern_log_table(patterns, parameter)
   shift <- apply(logs, 2L, max)
   shift[!is.finite(shift)] <- 0
@@ -241,6 +252,10 @@ em_estep_cluster <- function(Estep_parallel_core, y, dist_class = NULL) {
       !is.finite(cores) || cores < 1 || cores != floor(cores) || cores > .Machine$integer.max)
     stop("parallel_core (Estep_parallel_core) must be a positive integer.")
   n <- min(cores, if (is.list(y)) length(y) else 1L)
+  if (inherits(y, "chmm_packed_bern")) {
+    if (!identical(dist_class, "mvbern")) stop("Packed data require dist_class = 'mvbern'.")
+    return(em_packed_workers(n))
+  }
   if (n <= 1L) return(NULL)
   workers <- parallel::makePSOCKcluster(n, rscript_args = "--vanilla")
   initialized <- FALSE
@@ -269,6 +284,11 @@ em_sequence_expectation <- function(input, A, prior, emission, log_emission) {
 }
 
 em_expectations <- function(y, A, x, probs, patterns = NULL, workers = NULL) {
+  if (inherits(y, "chmm_packed_bern")) {
+    fb <- em_packed_fb(y, A, x, probs, workers)
+    return(list(V = fb$V_sum, start = list(matrix(fb$U)), mark_counts = fb$mark_counts,
+                occupancy = fb$occupancy))
+  }
   k <- nrow(A)
   V <- matrix(0, k, k)
   start <- numeric(k)
@@ -321,8 +341,14 @@ em_expectations <- function(y, A, x, probs, patterns = NULL, workers = NULL) {
 
 em_emission_update <- function(y, stats, dist_class, parameter, patterns) {
   if (dist_class == "mvbern") {
-    ones <- crossprod(stats$pattern_weight, patterns$one)
-    observed <- crossprod(stats$pattern_weight, patterns$observed)
+    if (inherits(patterns, "chmm_packed_bern")) {
+      # Packed inputs have no missing marks, so all denominators are the occupancy.
+      ones <- stats$mark_counts
+      observed <- matrix(stats$occupancy, nrow(ones), ncol(ones))
+    } else {
+      ones <- crossprod(stats$pattern_weight, patterns$one)
+      observed <- crossprod(stats$pattern_weight, patterns$observed)
+    }
     return(lapply(seq_along(parameter), function(i) {
       p <- parameter[[i]]$prob
       keep <- observed[i, ] > 0

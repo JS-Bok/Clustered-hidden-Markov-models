@@ -35,7 +35,7 @@ busy() {
 }
 
 status() {
-  local m folder phase last
+  local m folder phase
   pte status
   if busy "$lock"; then echo "Preparation active. See $log"; fi
   if [[ -e $log ]]; then tail -n 2 "$log"; fi
@@ -53,12 +53,8 @@ status() {
     printf 'M%s   %s   %s\n' "$m" "$phase" "$folder"
     if [[ -s $folder/summary.tsv ]]; then
       cat "$folder/summary.tsv"
-    elif [[ -s $folder/lambda_iterations.tsv || -s $folder/hmm_iterations.tsv ]]; then
-      last="$folder/hmm_iterations.tsv"
-      [[ ! -s $folder/lambda_iterations.tsv ]] || last="$folder/lambda_iterations.tsv"
-      printf 'Last checkpoint (%s)\n' "$(basename "$last")"
-      head -n 1 "$last"
-      tail -n 1 "$last"
+    elif [[ -s $folder/HMM$m.rds ]]; then
+      printf 'HMM saved. CHMM has not finished.\n'
     fi
   done
 }

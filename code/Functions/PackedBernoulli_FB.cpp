@@ -108,7 +108,7 @@ static void fb_one(const Seq& s, Stats& o, int K, int D, int B,
         last=first-1;
     }
     for(int ij=0;ij<K*K;ij++) o.trans[ij]*=cols[ij];
-    // Aggregate by byte value before unpacking the 225 binary marks.
+    // Aggregate by byte value before unpacking the binary marks.
     vector<double> groups(size_t(B)*256*K);
     for(int c=0;c<C;c++) {
         const double* w=&W[size_t(c)*K];
@@ -126,7 +126,7 @@ static void fb_one(const Seq& s, Stats& o, int K, int D, int B,
 }
 
 // [[Rcpp::export]]
-Rcpp::List lcl_fb(Rcpp::List sequences, Rcpp::NumericMatrix A, Rcpp::NumericMatrix P,
+Rcpp::List em_packed_fb_cpp(Rcpp::List sequences, Rcpp::NumericMatrix A, Rcpp::NumericMatrix P,
                   Rcpp::NumericVector pi, int threads) {
     const int K=A.nrow(), D=P.ncol(), B=(D+7)/8, S=sequences.size();
     if(K<2||D<1||S<1||A.ncol()!=K||P.nrow()!=K||pi.size()!=K||threads<1||threads>S)
@@ -149,7 +149,7 @@ Rcpp::List lcl_fb(Rcpp::List sequences, Rcpp::NumericMatrix A, Rcpp::NumericMatr
         Rcpp::List r=sequences[j];
         Rcpp::IntegerVector ids=r["ids"];
         Rcpp::RawMatrix pat=r["patterns"];
-        if(ids.size()<1 || pat.nrow()!=B) Rcpp::stop("Invalid sequence or pattern width");
+        if(ids.size()<1 || pat.nrow()!=B || pat.ncol()<1) Rcpp::stop("Invalid sequence or pattern width");
         input[j]={INTEGER(ids),RAW(pat),static_cast<int>(ids.size()),pat.ncol()};
         for(int id:ids) if(id<1||id>pat.ncol()) Rcpp::stop("Invalid pattern index");
     }

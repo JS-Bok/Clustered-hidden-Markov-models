@@ -13,6 +13,7 @@ Rcpp::cppFunction("arma::mat armaInv(arma::mat x) { return arma::inv(x); }", dep
 
 
 source("code/Functions/EM_Control.R", local = TRUE)
+source("code/Functions/PackedBernoulli.R", local = TRUE)
 source("code/Functions/EM_Estep.R", local = TRUE)
 source("code/Functions/EM_Transition.R", local = TRUE)
 
@@ -386,6 +387,9 @@ mLHf <- function(y, A, dist_class, parameter, prob_prev=NULL, x=NULL,
   }
   if (dist_class == "mvbern" && is.null(prob_prev))
     prob_prev <- em_prob_cache(y, x, dist_class, parameter)
+
+  if (inherits(y, "chmm_packed_bern"))
+    return(em_packed_fb(y, A, x, prob_prev, workers)$loglik)
 
   emission <- log_emission <- shift <- NULL
   cached <- !is.null(prob_prev)

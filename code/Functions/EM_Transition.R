@@ -2,6 +2,43 @@
 source("code/Functions/Transition_Functions.R", local = TRUE)
 source("code/Functions/SCAD_Functions.R", local = TRUE)
 
+# MLE and MPLE share the likelihood and log-barrier gradient. MPLE adds
+# the ADMM term separately. grad_LB remains the coordinate-wise reference.
+# For row i and free column j, write u = U[[1]], pi = B %*% 1 (vector).
+# The initial-state term in grad_LB is exactly
+#   (u / pi)' B [pi_i (e_m - e_j)] = pi_i (d_m - d_j), d = B' (u / pi).
+# This reorders the products without approximating the stationary term.
+em_barrier_gradient <- function(A_vec, U, V_sum, tot_time, LB_par) {
+  m <- nrow(V_sum)
+  A <- vec2mat(A_vec, m)
+  B <- Matrix::solve(diag(m) - t(A) + 1)
+  pi0 <- as.numeric(rowSums(B))
+  d <- as.numeric(crossprod(B, as.numeric(U[[1]]) / pi0))
+  start <- outer(pi0, d[m] - d[-m])
+  counts <- -V_sum / A + V_sum[, m] / A[, m]
+  barrier <- -1 / A + 1 / A[, m]
+  as.vector(t((start + counts[, -m, drop = FALSE]) / tot_time +
+              barrier[, -m, drop = FALSE] / LB_par))
+}
+
+# Each row of A contributes a block diag(d) + c * 1 1' to hessian_nonpen.
+# Apply its inverse directly, with weights = 1/d, without forming the
+# m(m-1) by m(m-1) Hessian. The coordinates are stacked row by row.
+mle_newton_direction <- function(A_vec, V_sum, LB_par, m, tot_time, gradient) {
+  P <- matrix(A_vec, nrow = m, byrow = TRUE)
+  barrier <- 1 / LB_par
+  weights <- P^2 / (V_sum[, -m, drop = FALSE] / tot_time + barrier)
+  c_inv <- (1 - rowSums(P))^2 / (V_sum[, m] / tot_time + barrier)
+
+  # Center at the largest weight to limit cancellation near the simplex boundary.
+  rhs <- matrix(gradient, nrow = m, byrow = TRUE)
+  anchor <- rhs[cbind(seq_len(m), max.col(weights, ties.method = "first"))]
+  centered <- rhs - anchor
+  correction <- (anchor * c_inv - rowSums(weights * centered)) /
+                (c_inv + rowSums(weights))
+  as.vector(t(weights * (centered + correction)))
+}
+
 # U[[1]] contains summed posterior counts at the first position of each sequence.
 # V_sum contains expected transition counts, and tot_time counts observations.
 mle_transition <- function(A, U, V_sum, tot_time) {
@@ -22,25 +59,28 @@ mle_transition <- function(A, U, V_sum, tot_time) {
       NM_step <- NM_step+1
 
       if(NM_step == 2){
-        grad_value <- grad_LB(A_vec, U,V_sum, tot_time,LB_par)
-        hess <- hessian_nonpen(A_vec, V_sum, LB_par,m,tot_time)
-        hess_grad <- tryCatch({
-          R <- chol(hess)
-          backsolve(R, forwardsolve(t(R), grad_value))
-        }, error = function(e) {
-          tryCatch({
-            solve(hess, grad_value)
-          }, error = function(e) {
-            hess_inv <- tryCatch({chol2inv(chol(hess))},
-                                 error = function(e) { tryCatch({armaInv(hess)},
-                                                                error = function(e) { return(inv_svd(hess)) }
-                                 ) }
-            )
-            hess_inv %*% grad_value
-          }
-          )
-
-        })
+        grad_value <- em_barrier_gradient(A_vec, U, V_sum, tot_time, LB_par)
+        hess_grad <- mle_newton_direction(A_vec, V_sum, LB_par, m, tot_time, grad_value)
+        # Previous dense Newton update:
+        # grad_value <- grad_LB(A_vec, U,V_sum, tot_time,LB_par)
+        # hess <- hessian_nonpen(A_vec, V_sum, LB_par,m,tot_time)
+        # hess_grad <- tryCatch({
+        #   R <- chol(hess)
+        #   backsolve(R, forwardsolve(t(R), grad_value))
+        # }, error = function(e) {
+        #   tryCatch({
+        #     solve(hess, grad_value)
+        #   }, error = function(e) {
+        #     hess_inv <- tryCatch({chol2inv(chol(hess))},
+        #                          error = function(e) { tryCatch({armaInv(hess)},
+        #                                                         error = function(e) { return(inv_svd(hess)) }
+        #                          ) }
+        #     )
+        #     hess_inv %*% grad_value
+        #   }
+        #   )
+        #
+        # })
       }
       if (sum(grad_value * hess_grad)/2 < 1e-15) { break }
       BLS <- 1
@@ -65,25 +105,28 @@ mle_transition <- function(A, U, V_sum, tot_time) {
         t <- t*beta
       }
 
-      grad_new <- grad_LB(A_vec_new, U,V_sum, tot_time, LB_par)
-      hess <- hessian_nonpen(A_vec_new, V_sum, LB_par,m,tot_time)
-      hess_grad <- tryCatch({
-        R <- chol(hess)
-        backsolve(R, forwardsolve(t(R), grad_new))
-      }, error = function(e) {
-        tryCatch({
-          solve(hess, grad_new)
-        }, error = function(e) {
-          hess_inv <- tryCatch({chol2inv(chol(hess))},
-                               error = function(e) { tryCatch({armaInv(hess)},
-                                                              error = function(e) { return(inv_svd(hess)) }
-                               ) }
-          )
-          hess_inv %*% grad_new
-        }
-        )
-
-      })
+      grad_new <- em_barrier_gradient(A_vec_new, U, V_sum, tot_time, LB_par)
+      hess_grad <- mle_newton_direction(A_vec_new, V_sum, LB_par, m, tot_time, grad_new)
+      # Previous dense Newton update:
+      # grad_new <- grad_LB(A_vec_new, U,V_sum, tot_time, LB_par)
+      # hess <- hessian_nonpen(A_vec_new, V_sum, LB_par,m,tot_time)
+      # hess_grad <- tryCatch({
+      #   R <- chol(hess)
+      #   backsolve(R, forwardsolve(t(R), grad_new))
+      # }, error = function(e) {
+      #   tryCatch({
+      #     solve(hess, grad_new)
+      #   }, error = function(e) {
+      #     hess_inv <- tryCatch({chol2inv(chol(hess))},
+      #                          error = function(e) { tryCatch({armaInv(hess)},
+      #                                                         error = function(e) { return(inv_svd(hess)) }
+      #                          ) }
+      #     )
+      #     hess_inv %*% grad_new
+      #   }
+      #   )
+      #
+      # })
       #Stopping criteria for newton's method
       e2 <- sum(grad_new * hess_grad)/2
 
@@ -147,23 +190,49 @@ group_fused_newton_direction <- function(A_vec, V_sum, rho, LB_par, m, tot_time,
   as.vector(t(row_direction))[active]
 }
 
+# Pairwise differences depend only on m. Keep one state count per R process
+# across EM iterations and lambdas. Changing m replaces the previous cache.
+em_sparse_differences <- local({
+  last_m <- NULL
+  cached <- NULL
+  function(m) {
+    if (!is.null(last_m) && m == last_m) return(cached)
+    # Preserve the pair and free-coordinate order of diff_mat(m, m - 1).
+    pairs <- ordered_pairs_diffmat(m)
+    q <- m - 1L
+    nr <- nrow(pairs) * q
+    col_id <- function(side)
+      (rep(pairs[, side], each = q) - 1L) * q + rep(seq_len(q), nrow(pairs))
+    D <- Matrix::sparseMatrix(i = rep(seq_len(nr), 2L),
+                              j = c(col_id(1L), col_id(2L)),
+                              x = rep(c(1, -1), each = nr), dims = c(nr, m * q))
+    Dt <- Matrix::t(D)
+    cached <<- list(D = D, Dt = Dt, gram = Dt %*% D)
+    last_m <<- m
+    cached
+  }
+})
+
 mple_transition <- function(A, U, V_sum, tot_time, Lambda, penalty_type) {
   m <- nrow(A)
   A_vec <- as.vector(t(A[,c(1:(m-1))]))
 
   if (penalty_type %in% c("group_fused_scad", "fused_scad", "group_fused_lasso")) {
 
-    # Pairwise-Differential matrix
-    D <- diff_mat(m, (m-1))
-    tDD <- t(D) %*% D
+    # Only products with vectors are converted back to ordinary R matrices.
+    operators <- em_sparse_differences(m)
+    D <- operators$D
+    Dt <- operators$Dt
+    tDD <- operators$gram
 
     # initial alpha and beta in ADMM
-    a <- D %*% A_vec
+    a <- as.matrix(D %*% A_vec)
     b <- rep(0, length = nrow(D))
 
   } else if (penalty_type %in% c("group_scad", "scad")) {
 
     D <- diag(m*(m-1))
+    Dt <- D
     tDD <- diag(m*(m-1))
 
     # initial alpha and beta in ADMM
@@ -225,7 +294,7 @@ mple_transition <- function(A, U, V_sum, tot_time, Lambda, penalty_type) {
     # Initial step size of Log-Barrier method
     t_0 <- 1
     # Pre-calculated value for efficient calculation.
-    Dab <- t(D) %*% (a-b)
+    Dab <- as.matrix(Dt %*% (a-b))
 
     ### Update A_vec ###
     if(ad==1){
@@ -247,7 +316,8 @@ mple_transition <- function(A, U, V_sum, tot_time, Lambda, penalty_type) {
         # A Newton direction is valid only for the coordinates used to solve it.
         if (!identical(Update_ind, previous_ind)) {
           previous_ind <- Update_ind
-          grad_value <- grad_LB(A_vec, U, V_sum, tot_time, LB_par) + rho*(tDD %*% A_vec - Dab)
+          grad_value <- em_barrier_gradient(A_vec, U, V_sum, tot_time, LB_par) +
+            rho*(as.matrix(tDD %*% A_vec) - Dab)
           # Previous dense update (kept here for comparison).
           # hess <- hessian(A_vec, V_sum, rho, LB_par, m, tot_time)
 
@@ -329,7 +399,8 @@ mple_transition <- function(A, U, V_sum, tot_time, Lambda, penalty_type) {
         A_vec <- A_vec_new
         DA <- DA - t * u
 
-        grad_new <- grad_LB(A_vec, U, V_sum, tot_time, LB_par) + rho*(tDD %*% A_vec - Dab)
+        grad_new <- em_barrier_gradient(A_vec, U, V_sum, tot_time, LB_par) +
+          rho*(as.matrix(tDD %*% A_vec) - Dab)
         # Previous dense update (kept here for comparison).
         # hess <- hessian(A_vec, V_sum, rho, LB_par, m, tot_time)
 
@@ -404,10 +475,10 @@ mple_transition <- function(A, U, V_sum, tot_time, Lambda, penalty_type) {
 
     # Values for Stopping criteria
     r <- DA - a
-    s <- rho * t(D) %*% (a-a_old)
+    s <- rho * as.matrix(Dt %*% (a-a_old))
 
     e1_pri <- sqrt(nrow(D))*1e-6 + 1e-3 * max(n2_sqrt(DA), n2_sqrt(a))
-    e1_dual <- sqrt(ncol(D))*1e-6 + 1e-3 * n2_sqrt(t(D) %*% (rho*b))
+    e1_dual <- sqrt(ncol(D))*1e-6 + 1e-3 * n2_sqrt(as.matrix(Dt %*% (rho*b)))
     er <- n2_sqrt(r)
     es <-n2_sqrt(s)
 
@@ -429,7 +500,7 @@ mple_transition <- function(A, U, V_sum, tot_time, Lambda, penalty_type) {
   B <- 1-matrix(apply(A, MARGIN = 1, sum), nrow=m)
   A <- cbind(A, B)
 
-  SCAD_variable <- D %*% A_vec
+  SCAD_variable <- as.matrix(D %*% A_vec)
   if (penalty_type == "group_fused_scad") {
     Pen <- 0
     for (i in c(1:(m*(m-1)/2))) {

@@ -1,3 +1,21 @@
+# Publish only complete files in the LCL result directory.
+em_publish <- function(path, write) {
+  tmp <- tempfile(tmpdir = dirname(path))
+  on.exit(unlink(tmp))
+  write(tmp)
+  if (!file.rename(tmp, path)) stop("Cannot publish ", path)
+}
+
+em_save_fit <- function(value, path) em_publish(path, function(f) saveRDS(value, f))
+em_save_table <- function(value, path) em_publish(path, function(f)
+  write.table(value, f, sep = "\t", row.names = FALSE, quote = FALSE))
+
+# Validate a transition matrix before writing it or resuming a saved fit.
+em_check_transition <- function(A) {
+  stopifnot(is.matrix(A), nrow(A) == ncol(A), all(is.finite(A)), min(A) >= 0,
+            max(abs(rowSums(A) - 1)) < 1e-9)
+}
+
 # Pack the 225 tracks without representing a 225-bit pattern as an R number.
 # The tie break is feature order in tracks.tsv, '0' before '1'.
 unpack_bits <- function(p, d) {
@@ -62,12 +80,12 @@ seed_model <- function(sequences, features, top, m) {
 
 write_initial <- function(z,folder) {
   dir.create(folder,recursive=TRUE,showWarnings=FALSE)
-  save_fit(z,file.path(folder,"initialization.rds"))
-  save_table(z$states,file.path(folder,"initial_patterns.tsv"))
+  em_save_fit(z,file.path(folder,"initialization.rds"))
+  em_save_table(z$states,file.path(folder,"initial_patterns.tsv"))
   for (name in c("transitions","A")) {
     a <- z[[name]]
     colnames(a) <- paste0("to_",seq_len(ncol(a)))
-    save_table(data.frame(from=seq_len(nrow(a)),a),
+    em_save_table(data.frame(from=seq_len(nrow(a)),a),
                file.path(folder,paste0("initial_",name,".tsv")))
   }
   now(sprintf("M=%d: background + %d patterns, %d/%d repeated positive bins (%.4f%%), training n=%d",
