@@ -14,6 +14,8 @@ ROOTS = (ROOT, LEGACY) if LEGACY.is_dir() and not LEGACY.is_symlink() else (ROOT
 PANELS = {"panels.R": ("PT37", "PTR60", "PTE96"), "pae69.R": ("PAE69",),
           "ae69_pa30.R": ("AE69", "PA30")}
 EPIDIRS = ("epiatlas18_all23", "epiatlas_patterns_all23")
+QUEUE_LOCK = Path("results/.cll13_AE69_PA30.lock")
+QUEUE_LABEL = "AE69 -> PA30 queue"
 PROC = Path("/proc")
 sys.path.insert(0, str(ROOT / ANALYSIS / "epiatlas18"))
 from restart_3jobs import freeze_tree, identity, send, still_running
@@ -36,7 +38,7 @@ def previous_locks():
     paths = []
     for root in ROOTS:
         out = root / "results"
-        paths.extend([out / "epiatlas_cll13/.fit.lock", out / ".cll13_AE69_PA30.lock"])
+        paths.extend([out / "epiatlas_cll13/.fit.lock", root / QUEUE_LOCK])
         for tags in PANELS.values():
             paths.extend(out / ("epiatlas_cll13_" + t) / ".fit.lock" for t in tags)
     out = ROOT / "results"
@@ -59,8 +61,9 @@ def classify(cwd, exe, argv):
         return None
     cll = cwd / ANALYSIS / "epiatlas_cll"
     if exe == "bash" and len(argv) == 4 and argv[2] == "_run":
-        if ((cwd / argv[1]).resolve() == cll / "ae69_pa30.sh" and argv[3].isdecimal()):
-            return "AE69 -> PA30 queue"
+        if ((cwd / argv[1]).resolve() == cll / "ae69_pa30.sh" and
+                re.fullmatch(r"[1-9]|1[0-9]|2[0-3]", argv[3])):
+            return QUEUE_LABEL
     if exe != "R":
         return None
     files = [(cwd / a[7:]).resolve() for a in argv if a.startswith("--file=")]
@@ -98,6 +101,10 @@ def classify(cwd, exe, argv):
     return None
 
 
+def command(proc):
+    return os.fsdecode((proc / "cmdline").read_bytes()).rstrip("\0").split("\0")
+
+
 def identify(pid):
     proc = PROC / str(pid)
     try:
@@ -110,7 +117,7 @@ def identify(pid):
         if cwd not in ROOTS:
             return None
         exe = (proc / "exe").resolve(strict=True).name
-        argv = os.fsdecode((proc / "cmdline").read_bytes()).rstrip("\0").split("\0")
+        argv = command(proc)
         label = classify(cwd, exe, argv)
         if label and still_running(pid,start):
             return start, cwd, label
@@ -130,29 +137,80 @@ def scan():
     return found
 
 
+def open_files(pid):
+    for fd in (PROC / str(pid) / "fd").iterdir():
+        try:
+            st = fd.stat()
+            yield st.st_dev, st.st_ino
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+
+
+def parent_pid(proc):
+    # In /proc/PID/stat the two fields after "(comm)" are state and PPID.
+    return int((proc / "stat").read_bytes().rsplit(b") ", 1)[1].split()[1])
+
+
+def queue_lock_owner(path, key, starts):
+    # ae69_pa30.sh uses "flock -o LOCK bash ... _run N". The outer flock
+    # alone holds LOCK and exits when bash exits. Never signal that parent.
+    root = path.parent.parent
+    if root not in ROOTS or path != root / QUEUE_LOCK:
+        return None
+    for pid, start in starts.items():
+        if identify(pid) != (start, root, QUEUE_LABEL):
+            continue
+        proc = PROC / str(pid)
+        try:
+            ppid = parent_pid(proc)
+            parent = PROC / str(ppid)
+            birth, _ = identity(ppid)
+            if (ppid <= 1 or not birth or parent.stat().st_uid != os.getuid() or
+                    (parent / "exe").resolve(strict=True).name != "flock" or
+                    (parent / "cwd").resolve(strict=True) != root):
+                continue
+            argv = command(parent)
+            if (len(argv) != 10 or argv[1:5] != ["-n", "-E", "73", "-o"] or
+                    (root / argv[5]).resolve() != path or
+                    argv[6:] != command(proc)):
+                continue
+            if (key in open_files(ppid) and still_running(ppid, birth) and
+                    parent_pid(proc) == ppid and still_running(pid, start)):
+                return ppid
+        except (OSError, ValueError, IndexError):
+            continue
+    return None
+
+
 def inspect_previous():
     jobs = scan()
     for pid, (_, cwd, name) in jobs.items():
         print(f"Previous: {name} PID={pid} in {cwd}", flush=True)
     locks = previous_locks()
     print(f"Previous analysis drivers: {len(jobs)}, active locks: {len(locks)}", flush=True)
-    for path in locks.values():
+    for key, path in locks.items():
         print(f"  locked: {path}", flush=True)
+        if path.name == QUEUE_LOCK.name:
+            owner = queue_lock_owner(path, key, {pid: item[0] for pid, item in jobs.items()})
+            print(f"  Queue lock verified: parent flock PID={owner}" if owner else
+                  "  Queue lock unverified. Switch requires a verified owner.", flush=True)
     return jobs, locks
 
 
 def verify_locks(frozen, locks):
-    # Includes flock -o children of the two-panel bash queue.
+    # Recheck after pausing the drivers. Only the known AE69/PA30 queue
+    # lock can belong to an external parent. All fit locks stay in-tree.
     missing = dict(locks)
+    for key, path in locks.items():
+        if path.name == QUEUE_LOCK.name:
+            if queue_lock_owner(path, key, frozen) is None:
+                raise RuntimeError(f"Unverified AE69/PA30 queue lock. No TERM sent: {path}")
+            del missing[key]
     for pid, birth in frozen.items():
         if not missing or not still_running(pid,birth):
             continue
-        for fd in (PROC / str(pid) / "fd").iterdir():
-            try:
-                st = fd.stat()
-                missing.pop((st.st_dev, st.st_ino), None)
-            except (FileNotFoundError, ProcessLookupError):
-                pass
+        for key in open_files(pid):
+            missing.pop(key, None)
     if missing:
         raise RuntimeError("Unidentified active lock. No TERM sent: " +
                            ", ".join(str(p) for p in missing.values()))
