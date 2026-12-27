@@ -1,4 +1,4 @@
-"""Four independent LCL HMMs at a time. Statistical work stays in the project R functions."""
+"""Four independent LCL fits at a time. Statistical work stays in the project R functions."""
 import csv
 import fcntl
 import hashlib
@@ -17,15 +17,24 @@ import download
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-DEST = ROOT / "results/zou_lcl75_bic"
-LOGS = ROOT / "logs/zou_lcl75_bic"
+CHMM = sys.argv[1:2] == ["chmm"]
+RUN = "zou_lcl75_chmm_bic" if CHMM else "zou_lcl75_bic"
+HMM_DEST = ROOT / "results/zou_lcl75_bic"
+DEST = ROOT / "results" / RUN
+LOGS = ROOT / "logs" / RUN
 LOCK = DEST / ".batch.lock"
 STOP = DEST / ".stop"
-SCRIPT = str(HERE / "bic_fit.R")
+SCRIPT = str(HERE / ("bic_chmm.R" if CHMM else "bic_fit.R"))
 ORDERS = tuple(range(100, 1, -1))
 JOBS, THREADS = 4, 22
-FIELDS = ("M","chromosomes","bins","features","iterations","converged","relative_change",
+HMM_FIELDS = ("M","chromosomes","bins","features","iterations","converged","relative_change",
           "loglik","df","BIC","distinct_rows","model_md5")
+SUMMARY = ("states","groups","status","lambda","chromosomes","bins","features",
+           "hmm_loglik","chmm_loglik","hmm_BIC","chmm_BIC")
+CHMM_FIELDS = ("M","groups","M_minus_G","status","lambda","chmm_BIC","hmm_BIC","delta_vs_hmm",
+               "chmm_loglik","hmm_loglik","df","chromosomes","bins","features")
+FIELDS = CHMM_FIELDS if CHMM else HMM_FIELDS
+SCORE = "chmm_BIC" if CHMM else "BIC"
 stopping = False
 
 
@@ -37,13 +46,13 @@ def folder(m):
     return DEST / f"M{m}"
 
 
-def result(m):
-    path = folder(m) / "summary.tsv"
+def hmm_result(m, base):
+    path = base / "summary.tsv"
     if not path.is_file():
         return None
     with path.open(newline="") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
-    if len(rows) != 1 or tuple(rows[0]) != FIELDS:
+    if len(rows) != 1 or tuple(rows[0]) != HMM_FIELDS:
         raise ValueError(f"Malformed {path}")
     row = rows[0]
     n, g = int(row["bins"]), int(row["distinct_rows"])
@@ -54,10 +63,54 @@ def result(m):
              and 2 <= int(row["iterations"]) <= 1000 and row["converged"] in ("TRUE","FALSE")
              and (row["converged"] == "TRUE" or int(row["iterations"]) == 1000)
              and abs(delta) < 0.001)
-    model = folder(m) / f"HMM{m}.rds"
+    model = base / f"HMM{m}.rds"
     if not valid or not model.is_file() or hashlib.md5(model.read_bytes()).hexdigest() != row["model_md5"]:
         raise ValueError(f"Inconsistent model or BIC in {path}. No overwrite.")
     return row
+
+
+def chmm_result(m):
+    base = folder(m)
+    marker = base / "complete.md5"
+    if not marker.is_file():
+        return None
+    path = base / "summary.tsv"
+    with path.open(newline="") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    if len(rows) != 1 or tuple(rows[0]) != SUMMARY or None in rows[0].values():
+        raise ValueError(f"Malformed {path}")
+    row = rows[0]
+    hmm = hmm_result(m, HMM_DEST / f"M{m}")
+    if (not hmm or hmm["converged"] != "TRUE" or int(row["states"]) != m
+            or any(row[k] != hmm[k] for k in ("bins","features","chromosomes"))
+            or abs(float(row["hmm_BIC"]) - float(hmm["BIC"])) >= 0.001
+            or abs(float(row["hmm_loglik"]) - float(hmm["loglik"])) >= 0.001):
+        raise ValueError(f"Mismatch with source HMM in {path}")
+    files = [path]
+    lam = float(row["lambda"])
+    row["M"] = row.pop("states")
+    if lam == 0:
+        if row["status"] != "hmm_fallback" or any(row[k] for k in ("chmm_BIC","chmm_loglik","groups")):
+            raise ValueError(f"Unexpected CHMM values in {path}")
+        row.update(M_minus_G="", df="", delta_vs_hmm="")
+    else:
+        g = int(row["groups"])
+        df = m*225 + g*(m-1)
+        bic = float(row["chmm_BIC"])
+        expected = -2*float(row["chmm_loglik"]) + df*math.log(int(row["bins"]))
+        if not (0 < lam < 1 and 1 <= g <= m and abs(expected-bic) < 0.001
+                and row["status"] == ("clustered" if g < m else "no_fusion")):
+            raise ValueError(f"Inconsistent CHMM or BIC in {path}")
+        row.update(M_minus_G=m-g, df=df, delta_vs_hmm=bic-float(row["hmm_BIC"]))
+        files.extend([base / f"CHMM{m}.rds", base / "groups.tsv", base / "row_distances.tsv"])
+    hashes = [f"{hashlib.md5(p.read_bytes()).hexdigest()} {p.name}" for p in files]
+    if hashes != marker.read_text().splitlines():
+        raise ValueError(f"Changed CHMM results in {base}. No overwrite.")
+    return row
+
+
+def result(m):
+    return chmm_result(m) if CHMM else hmm_result(m, folder(m))
 
 
 def collected():
@@ -78,22 +131,26 @@ def write_table(name, fields, rows):
     os.replace(f.name, path)
 
 
+def eligible(row):
+    return row["status"] != "hmm_fallback" if CHMM else row["converged"] == "TRUE"
+
+
 def leading(rows):
-    ok = [r for r in rows.values() if r["converged"] == "TRUE"]
-    return min(ok, key=lambda r: (float(r["BIC"]),int(r["M"]))) if ok else None
+    ok = (r for r in rows.values() if eligible(r))
+    return min(ok, key=lambda r: (float(r[SCORE]),int(r["M"])), default=None)
 
 
 def publish(rows):
-    # Only converged fits enter the ranking. Publish the final choice only after all 99.
+    # A lambda=0 return completes an order but contributes no CHMM score.
     best = leading(rows)
     report = []
     for m in sorted(rows):
         row = rows[m]
-        diff = float(row["BIC"]) - float(best["BIC"]) if row["converged"] == "TRUE" else "NA"
+        diff = float(row[SCORE]) - float(best[SCORE]) if eligible(row) else ("" if CHMM else "NA")
         report.append(dict(row, delta_BIC=diff))
     write_table("bic.tsv", FIELDS + ("delta_BIC",), report)
-    final = len(rows) == len(ORDERS) and all(r["converged"] == "TRUE" for r in rows.values())
-    write_table("best.tsv", FIELDS, [best] if final else [])
+    final = len(rows) == len(ORDERS) and (CHMM or all(eligible(r) for r in rows.values()))
+    write_table("best.tsv", FIELDS, [best] if final and best else [])
     return final
 
 
@@ -105,18 +162,28 @@ def status():
     bic_handover.inspect_previous()
     rows = collected()
     running = active()
-    bad = sorted(m for m, r in rows.items() if r["converged"] != "TRUE")
+    state = "active" if bic_handover.busy(LOCK) else "idle"
+    bad = sorted(m for m, r in rows.items() if not eligible(r))
     best = leading(rows)
-    print("BIC batch:", "active" if bic_handover.busy(LOCK) else "idle",
-          f"finished={len(rows)}/{len(ORDERS)} converged={len(rows)-len(bad)}",
-          f"running={running} nonconverged={bad}")
+    if CHMM:
+        clustered = sum(r["status"]=="clustered" for r in rows.values())
+        print("CHMM BIC batch:", state, f"finished={len(rows)}/{len(ORDERS)}",
+              f"scored={len(rows)-len(bad)} clustered={clustered} running={running} fallback={bad}")
+    else:
+        print("BIC batch:", state, f"finished={len(rows)}/{len(ORDERS)} converged={len(rows)-len(bad)}",
+              f"running={running} nonconverged={bad}")
     for m in running:
+        if CHMM:
+            print(f"  M={m} log={LOGS}/M{m}.log")
+            continue
         f = folder(m) / "hmm_iterations.tsv"
         it = f.read_text().strip().splitlines()[-1].split("\t")[1] if f.is_file() else "starting"
         print(f"  M={m} EM={it} log={LOGS}/M{m}.log")
     if best:
-        label = "Selected" if len(rows)==len(ORDERS) and not bad else "Provisional"
-        print(f"{label} M={best['M']} BIC={best['BIC']}")
+        label = "Selected" if len(rows)==len(ORDERS) and (CHMM or not bad) else "Provisional"
+        print(f"{label} M={best['M']} BIC={best[SCORE]}")
+    elif CHMM and rows:
+        print("No positive lambda selected among completed orders.")
     failed = DEST / "failures.tsv"
     if failed.exists():
         for line in failed.read_text().splitlines()[1:]:
@@ -134,7 +201,9 @@ def preflight(mode, cache):
     download.validate_manifest()
     env = dict(os.environ, LCL_BIC_CACHE=cache)
     env.pop("LCL_BIC_COLUMNS_OK", None)
-    if not (download.DATA/"ready.rds").exists() and not (DEST/"ready.rds").exists():
+    if not (download.DATA/"ready.rds").exists() and not (HMM_DEST/"ready.rds").exists():
+        if CHMM:
+            raise RuntimeError("Missing the packed HMM input. No rebuild or HMM refit.")
         for r in download.TRACKS:
             p = download.DATA / "columns" / (r["feature"] + ".bits")
             if not p.is_file() or download.sha(p) != r["column_sha256"]:
@@ -191,7 +260,8 @@ def schedule(rows, caches):
                     else:
                         rows[m] = row
                         publish(rows)
-                        log(f"{len(rows)}/{len(ORDERS)} M={m} BIC={row['BIC']} converged={row['converged']}")
+                        detail = row["status"] if CHMM else f"converged={row['converged']}"
+                        log(f"{len(rows)}/{len(ORDERS)} M={m} BIC={row[SCORE]} {detail}")
                 if pending and not stopping:
                     m = pending.pop(0)
                     live[slot] = (m, launch(m, slot, caches[slot]))
@@ -205,17 +275,23 @@ def schedule(rows, caches):
         for _, child in live.values():
             child.wait()
     if stopping:
-        log("Stopped. Resume with bic.sh start.")
+        log("Stopped. Resume with bic.sh chmm start." if CHMM else "Stopped. Resume with bic.sh start.")
         return 130
     rows = collected()
     final = publish(rows)
-    if leading(rows):
+    if (CHMM and rows) or leading(rows):
         subprocess.run(["Rscript",SCRIPT,"plot"], stdin=subprocess.DEVNULL, check=True)
     if not final or failures:
         log(f"INCOMPLETE: {len(rows)}/{len(ORDERS)} fits, failures={len(failures)}. Check bic.tsv and failures.tsv.")
         return 1
     best = leading(rows)
-    log(f"DONE {len(rows)}/{len(ORDERS)}. Minimum BIC at M={best['M']} BIC={best['BIC']}")
+    if CHMM:
+        scored = sum(eligible(row) for row in rows.values())
+        log(f"CHMM scores={scored} HMM returns={len(rows)-scored}")
+        if not best:
+            log("DONE. No positive lambda selected. No CHMM minimum.")
+            return 0
+    log(f"DONE {len(rows)}/{len(ORDERS)}. Minimum BIC at M={best['M']} BIC={best[SCORE]}")
     if int(best["M"]) in (min(ORDERS),max(ORDERS)):
         log("Minimum is at the search boundary. Interpret within the tested range.")
     return 0
@@ -231,11 +307,12 @@ def main(action):
     if action == "stop":
         if bic_handover.busy(LOCK):
             STOP.touch()
-            log("BIC stop requested. Current uncheckpointed EM steps may be lost.")
+            log("Stop requested. Unfinished orders restart from saved HMMs." if CHMM else
+                "BIC stop requested. Current uncheckpointed EM steps may be lost.")
         else:
             log("No BIC controller is active.")
         return 0
-    if action not in ("start","switch","check"):
+    if action not in ("start","switch","check") or (CHMM and action=="switch"):
         raise SystemExit("Use bic.sh")
     DEST.mkdir(parents=True,exist_ok=True)
     LOGS.mkdir(parents=True,exist_ok=True)
@@ -245,6 +322,10 @@ def main(action):
         except BlockingIOError:
             log("BIC batch is already active. No action.")
             return 0
+        other = HMM_DEST if CHMM else ROOT / "results/zou_lcl75_chmm_bic"
+        if (bic_handover.busy(other / ".batch.lock") or
+                any(bic_handover.busy(other / f"M{m}/.fit.lock") for m in ORDERS)):
+            raise RuntimeError(f"Another BIC batch is active in {other}. No new launch.")
         if active():
             raise RuntimeError("A BIC worker is still active. No new launch.")
         STOP.unlink(missing_ok=True)
@@ -254,7 +335,7 @@ def main(action):
             caches = [str(Path(tmp) / str(i)) for i in range(JOBS)]
             for path in caches:
                 Path(path).mkdir()
-            log("Checking inputs and R engine before handover.")
+            log("Checking saved HMMs and R engine." if CHMM else "Checking inputs and R engine before handover.")
             preflight("check" if action=="check" else "prepare", caches[0])
             rows = collected()
             if action=="check":
@@ -265,7 +346,11 @@ def main(action):
             if stopping or STOP.is_file():
                 return 130
             if len(rows) < len(ORDERS):
-                bic_handover.handover(stop_old=(action=="switch"))
+                if CHMM:
+                    if any(bic_handover.inspect_previous()):
+                        raise RuntimeError("Previous analyses still running. No stop or new fits.")
+                else:
+                    bic_handover.handover(stop_old=(action=="switch"))
             else:
                 log("All orders already fitted. No previous jobs stopped.")
             return schedule(rows, caches)
@@ -273,7 +358,7 @@ def main(action):
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1]))
+        sys.exit(main(sys.argv[2] if CHMM else sys.argv[1]))
     except Exception as exc:
         log("ERROR", exc)
         raise

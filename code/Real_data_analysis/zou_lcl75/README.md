@@ -1,15 +1,53 @@
 # Zou LCL 75명 · 상태 수 선택과 전이행 군집 분석
 
-두 분석은 같은 225개 열과 모든 200 bp 구간을 사용한다. 저장소 루트에서 목적에 맞는 실행 파일을 선택한다.
+세 분석은 같은 225개 열과 모든 200 bp 구간을 사용한다. 저장소 루트에서 목적에 맞는 실행 파일을 선택한다.
 
 | 목적 | 실행 파일 | 동시 작업 × 스레드 | `switch`가 중단할 수 있는 기존 작업 |
 |---|---|---|---|
+| 저장된 HMM에서 시작하는 CHMM 2~100상태의 BIC 비교 | `bic.sh chmm` | 4 × 22 | `switch` 사용 불가 |
 | 일반 HMM 2~100상태의 BIC 비교 | `bic.sh` | 4 × 22 | 확인된 EpiATLAS, CLL 및 Zou 85·100상태 작업 |
 | 85·100상태의 HMM 및 CHMM 적합 | `run.sh` | 2 × 22 | CLL의 PTE96 작업만 |
 
-**이전 작업을 유지하려면 `start`를 사용한다.** 중단 대상 작업이 남아 있으면 시작을 보류한다. `switch`는 `status`로 대상을 확인한 뒤 사용한다. 두 실행 파일 모두 `start`와 `switch`를 `nohup`으로 실행한다. 접수 메시지 이후 로그에서 실제 시작 여부를 확인한다.
+**이전 작업을 유지하려면 `start`를 사용한다.** 중단 대상 작업이 남아 있으면 시작을 보류한다. `switch`는 `status`로 대상을 확인한 뒤 사용한다. `start`와 지원되는 `switch` 명령은 `nohup`으로 실행한다. 접수 메시지 이후 로그에서 실제 시작 여부를 확인한다.
 
 Linux의 Rscript, 기존 CHMMs 패키지, Rcpp 빌드 환경, OpenMP, Python 3.8 이상, `flock`과 `nohup`을 사용한다. 자료를 받으려면 `curl`도 필요하다. 저장소의 `code/Functions/`와 이 폴더, `epiatlas18/restart_3jobs.py`가 필요하다. 추가 Python 패키지는 사용하지 않는다.
+
+## 저장된 HMM으로 2~100상태 CHMM의 BIC 비교
+
+일반 HMM 99개가 끝났으면 이 단계부터 실행한다. `results/zou_lcl75_bic/M{M}/HMM{M}.rds`에서 같은 M의 적합을 읽는다. 원본 HMM 파일과 `bic.tsv`는 그대로 둔다.
+
+```bash
+p=code/Real_data_analysis/zou_lcl75/bic.sh
+bash "$p" chmm check && bash "$p" chmm start
+```
+
+`check`는 기존 입력, 코드 검증값, 99개 HMM의 수렴 기록·모형·BIC를 확인하고 2상태 로그우도를 한 번 계산한다. 입력이나 적합 결과가 빠진 경우 해당 경로를 확인한다. 자동으로 HMM을 다시 적합하지 않는다. `start`는 `nohup`으로 실행되며 자체 검사 후 4개 작업에 각각 22스레드를 배정한다. 이전 분석을 종료하는 `switch`는 CHMM에 사용하지 않는다.
+
+```bash
+bash code/Real_data_analysis/zou_lcl75/bic.sh chmm status
+tail -F logs/zou_lcl75_chmm_bic.log
+# 특정 상태 수의 계산 내역
+tail -n 15 logs/zou_lcl75_chmm_bic/M100.log
+```
+
+`bic_chmm.R`에서 공용 `EM_MPLE(y, dist_class="mvbern", initial_hmm=h, parallel_core=22L)`를 사용한다. 각 M에서 기존 60개 λ 후보와 조기 종료 규칙을 유지한다. λ별 로그우도와 HMM 로그우도 차이의 절댓값이 `0.5 × log(n) × (M−1)²`를 넘으면 그 후보를 채택하기 전에 탐색을 끝낸다. 그때까지 채택 가능한 양의 λ 중 최소 BIC를 구하고, 이 값을 M 간에 비교한다.
+
+| `status` | 의미 | CHMM BIC 비교 |
+|---|---|---|
+| `clustered` | 양의 λ가 선택되고 전이행을 공유하는 상태가 있음 | 포함 |
+| `no_fusion` | 양의 λ가 선택되고 모든 전이행이 다름 | 포함 |
+| `hmm_fallback` | 공용 함수가 λ=0인 초기 HMM을 반환함 | CHMM BIC·로그우도·군집 수와 두 차이를 공란으로 두고 제외 |
+
+`hmm_fallback`만 보고 조기 종료와 후보별 계산 오류를 구별할 수 없다. 완료 건수는 공용 함수의 반환값을 저장한 건수다. 이 값으로 CHMM의 EM 또는 ADMM 수렴을 판정할 수 없다.
+
+**결과는 `results/zou_lcl75_chmm_bic/`에 저장한다.**
+
+- `bic.tsv`는 M별로 갱신한다. `groups`는 서로 다른 전체 전이행 수 G, `M_minus_G`는 M−G이다. BIC는 `−2 × loglik + (225M + G(M−1)) × log(14,405,156)`으로 검산한다.
+- `delta_BIC`는 현재 비교 가능한 최소 CHMM BIC와의 차이다. `delta_vs_hmm`은 같은 M의 CHMM BIC에서 HMM BIC를 뺀 값으로, 음수이면 CHMM의 BIC가 더 낮다.
+- `best.tsv`는 99개 M의 처리가 끝난 뒤 양의 λ가 선택된 모형 중 최소 BIC 한 행을 담는다. 동점이면 작은 M을 택한다. 미완료이거나 모두 λ=0이면 헤더만 남는다. `bic.pdf`는 배치 종료 시 생성한다.
+- `M{M}/summary.tsv`는 개별 결과다. 양의 λ가 선택되면 `CHMM{M}.rds`, `groups.tsv`와 `row_distances.tsv`도 저장한다. `failures.tsv`에는 실행 오류로 완료하지 못한 M을 기록한다.
+
+`bash "$p" chmm stop`으로 중단한 뒤 `idle`을 확인하고 `bash "$p" chmm start`로 재개한다. `complete.md5`가 있고 검증된 M은 λ=0도 건너뛴다. 도중에 멈춘 M은 저장된 HMM에서 λ 탐색을 다시 시작한다. 이미 선택된 CHMM 파일이 있고 출력만 중단됐다면 그 파일을 읽어 출력을 마무리한다.
 
 ## 일반 HMM의 상태 수 선택
 
@@ -81,7 +119,7 @@ tail -n 10 -F logs/zou_lcl75_M85.log logs/zou_lcl75_M100.log
 
 ## 공통 입력과 초기화
 
-[Zou, Maciejewski & Ernst (2025)](https://doi.org/10.1038/s42003-025-08179-5)의 LCL 시료 75명에서 H3K27ac, H3K4me1, H3K4me3를 측정한 225개 열을 사용한다. hg19의 chr1–22를 각각 독립 서열로 처리하고, 200 bp 구간 14,405,156개를 모두 학습한다. 두 분석 모두 같은 구간에서 얻은 225개 값을 하나의 관측벡터로 묶는다.
+[Zou, Maciejewski & Ernst (2025)](https://doi.org/10.1038/s42003-025-08179-5)의 LCL 시료 75명에서 H3K27ac, H3K4me1, H3K4me3를 측정한 225개 열을 사용한다. hg19의 chr1–22를 각각 독립 서열로 처리하고, 200 bp 구간 14,405,156개를 모두 학습한다. 세 분석 모두 같은 구간에서 얻은 225개 값을 하나의 관측벡터로 묶는다.
 
 - 공개 신호를 원본 그대로 보관하고, 0/1 입력을 재구성한다. `tracks.tsv`는 저자 모형의 열 순서와 열별 임계값, 원본 및 이진 열의 검증값이다. 임계값은 각 열에서 전체 구간의 평균을 모수로 하는 Poisson 분포의 0.9999 분위수와 1 중 큰 값이다. 해당 값 이상이면 1로 둔다. 공개 BigWig로부터 재구성했으므로 저자가 학습에 사용한 중간 이진 행렬과의 완전 일치를 전제하지 않는다.
 - 공개된 NA18856과 NA18858의 H3K4me1 파일은 바이트 단위로 동일하다. 두 열 모두 유지하므로 같은 관측 신호가 두 번 반영된다.

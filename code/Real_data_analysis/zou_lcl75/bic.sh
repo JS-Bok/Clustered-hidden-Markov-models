@@ -1,19 +1,31 @@
 #!/usr/bin/env bash
-# Run from bash or zsh using "bash code/Real_data_analysis/zou_lcl75/bic.sh switch".
+# Use "bic.sh chmm start" for penalized fits from the completed HMM sweep.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../../.."
 here=code/Real_data_analysis/zou_lcl75
 log=logs/zou_lcl75_bic.log
+runner=(python3 -u -B "$here/bic_queue.py")
+usage() {
+  echo "Usage: bash $here/bic.sh {status|check|switch|start|stop}" >&2
+  echo "       bash $here/bic.sh chmm {status|check|start|stop}" >&2
+  exit 2
+}
+if [[ $# -gt 0 && $1 == chmm ]]; then
+  shift
+  [[ $# == 1 && $1 != switch ]] || usage
+  runner+=(chmm)
+  log=logs/zou_lcl75_chmm_bic.log
+fi
 export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1
 export VECLIB_MAXIMUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 # The native chromosome loop explicitly requests a team of 22.
 export OMP_NUM_THREADS=1 OMP_DYNAMIC=FALSE OMP_THREAD_LIMIT=22
-if [[ $# != 1 ]]; then echo "Usage: bash $here/bic.sh {status|check|switch|start|stop}" >&2; exit 2; fi
+[[ $# == 1 ]] || usage
 case "$1" in
-  status|check|stop) exec python3 -u -B "$here/bic_queue.py" "$1" ;;
+  status|check|stop) exec "${runner[@]}" "$1" ;;
   start|switch)
     mkdir -p logs
-    nohup python3 -u -B "$here/bic_queue.py" "$1" >> "$log" 2>&1 </dev/null &
+    nohup "${runner[@]}" "$1" >> "$log" 2>&1 </dev/null &
     pid=$!
     printf 'BIC %s submitted, PID %s. Follow: tail -F %s\n' "$1" "$pid" "$log"
     sleep 1
@@ -24,5 +36,5 @@ case "$1" in
       exit "$rc"
     fi
     ;;
-  *) echo "Usage: bash $here/bic.sh {status|check|switch|start|stop}" >&2; exit 2 ;;
+  *) usage ;;
 esac
