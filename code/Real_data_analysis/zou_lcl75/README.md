@@ -1,9 +1,10 @@
 # Zou LCL 75명 · 상태 수 선택과 전이행 군집 분석
 
-세 분석은 같은 225개 열과 모든 200 bp 구간을 사용한다. 저장소 루트에서 목적에 맞는 실행 파일을 선택한다.
+모든 분석은 같은 225개 열과 모든 200 bp 구간을 사용한다. 저장소 루트에서 목적에 맞는 실행 파일을 선택한다.
 
 | 목적 | 실행 파일 | 동시 작업 × 스레드 | `switch`가 중단할 수 있는 기존 작업 |
 |---|---|---|---|
+| Newton 하한과 EM 허용오차를 조정한 CHMM 2~100상태 재적합 | `bic.sh chmm-refit` | 4 × 22 | `switch` 사용 불가 |
 | 저장된 HMM에서 시작하는 CHMM 2~100상태의 BIC 비교 | `bic.sh chmm` | 4 × 22 | `switch` 사용 불가 |
 | 일반 HMM 2~100상태의 BIC 비교 | `bic.sh` | 4 × 22 | 확인된 EpiATLAS, CLL 및 Zou 85·100상태 작업 |
 | 85·100상태의 HMM 및 CHMM 적합 | `run.sh` | 2 × 22 | CLL의 PTE96 작업만 |
@@ -11,6 +12,33 @@
 **이전 작업을 유지하려면 `start`를 사용한다.** 중단 대상 작업이 남아 있으면 시작을 보류한다. `switch`는 `status`로 대상을 확인한 뒤 사용한다. `start`와 지원되는 `switch` 명령은 `nohup`으로 실행한다. 접수 메시지 이후 로그에서 실제 시작 여부를 확인한다.
 
 Linux의 Rscript, 기존 CHMMs 패키지, Rcpp 빌드 환경, OpenMP, Python 3.8 이상, `flock`과 `nohup`을 사용한다. 자료를 받으려면 `curl`도 필요하다. 저장소의 `code/Functions/`와 이 폴더, `epiatlas18/restart_3jobs.py`가 필요하다. 추가 Python 패키지는 사용하지 않는다.
+
+## Newton 갱신 기준과 EM 허용오차를 조정한 CHMM 재적합
+
+기존 HMM 99개를 그대로 사용해 각 상태 수에서 λ를 다시 선택한다. 서버에서 아래 명령을 실행한다.
+
+```bash
+p=code/Real_data_analysis/zou_lcl75/bic.sh
+bash "$p" chmm-refit check && bash "$p" chmm-refit start
+bash "$p" chmm-refit status
+tail -F logs/zou_lcl75_chmm_bic_n10_e6.log
+```
+
+`start`는 자체 검사 뒤 100·99·98·97상태부터 최대 4개 작업을 실행한다. 각 작업이 염색체별 계산에 22스레드를 사용한다. `nohup`이 내장되어 있어 접속을 종료해도 계속된다. 기존 HMM이나 CHMM 배치가 실행 중이면 새로 시작하지 않는다.
+
+| 공용 EM_MPLE의 설정 | 기존 `chmm` | 이번 `chmm-refit` |
+|---|---:|---:|
+| Newton 갱신에 포함하는 자유좌표 | `A_vec > 1e-6` | `A_vec > 1e-10` |
+| EM의 벌점 로그우도 상대변화 허용오차 | `1e-5` | `1e-6` |
+
+공용 함수의 파일은 두 기존 분석의 검증 대상이다. `bic_refit.R`은 별도 R 프로세스 안에서 공용 전이함수의 Newton 갱신 조건 한 곳만 찾아 바꾸고, 공용 `EM_MPLE`에 `tol=1e-6`을 전달한다. 조건이 한 곳에서 확인되지 않으면 검사를 중단한다. EM 최대 30회, ADMM 최대 100회와 잔차 기준, γ=3.7, 군집 판정 기준, λ 후보 60개, 조기 종료와 BIC 선택 규칙은 기존 서버 실행과 같다.
+
+결과는 `results/zou_lcl75_chmm_bic_n10_e6/`에 별도로 저장한다. 기존 CHMM 결과는 필요하지 않다.
+
+- `bic.tsv`와 `best.tsv`의 `EM`, `em_converged`, `admm_at_cap`, `admm_unconverged`는 선택된 λ의 반복 수와 수렴 기록이다. 마지막 두 열은 각각 ADMM 100회에 도달한 EM 단계 수와 잔차 기준을 하나라도 충족하지 못한 EM 단계 수다. 100회에서 수렴할 수도 있다.
+- 수렴 정보는 비교를 위한 진단이다. 기존과 같이 양의 λ에서 선택한 BIC를 집계하므로 해석 전 `em_converged=TRUE`와 `admm_unconverged=0`을 확인한다. λ=0이면 CHMM BIC와 수렴 열이 빈칸이다.
+- `M98/lambda.tsv` 등에는 시도한 λ별로 마지막 EM 상대변화, ADMM 잔차를 허용오차로 나눈 최댓값, 후보 BIC와 선택 여부를 남긴다. 조기 종료를 일으킨 후보도 기록되므로 최종 선택은 `selected=TRUE`로 확인한다. 개별 로그는 `logs/zou_lcl75_chmm_bic_n10_e6/M98.log` 등이다.
+- `bash "$p" chmm-refit stop`으로 중단을 요청한다. `status`가 `idle`이면 같은 `start` 명령으로 재개한다. 완료된 상태 수는 건너뛰고 계산 중이던 상태 수의 λ 탐색은 해당 HMM에서 다시 시작한다.
 
 ## 저장된 HMM으로 2~100상태 CHMM의 BIC 비교
 
@@ -119,7 +147,7 @@ tail -n 10 -F logs/zou_lcl75_M85.log logs/zou_lcl75_M100.log
 
 ## 공통 입력과 초기화
 
-[Zou, Maciejewski & Ernst (2025)](https://doi.org/10.1038/s42003-025-08179-5)의 LCL 시료 75명에서 H3K27ac, H3K4me1, H3K4me3를 측정한 225개 열을 사용한다. hg19의 chr1–22를 각각 독립 서열로 처리하고, 200 bp 구간 14,405,156개를 모두 학습한다. 세 분석 모두 같은 구간에서 얻은 225개 값을 하나의 관측벡터로 묶는다.
+[Zou, Maciejewski & Ernst (2025)](https://doi.org/10.1038/s42003-025-08179-5)의 LCL 시료 75명에서 H3K27ac, H3K4me1, H3K4me3를 측정한 225개 열을 사용한다. hg19의 chr1–22를 각각 독립 서열로 처리하고, 200 bp 구간 14,405,156개를 모두 학습한다. 같은 구간에서 얻은 225개 값을 하나의 관측벡터로 묶는다.
 
 - 공개 신호를 원본 그대로 보관하고, 0/1 입력을 재구성한다. `tracks.tsv`는 저자 모형의 열 순서와 열별 임계값, 원본 및 이진 열의 검증값이다. 임계값은 각 열에서 전체 구간의 평균을 모수로 하는 Poisson 분포의 0.9999 분위수와 1 중 큰 값이다. 해당 값 이상이면 1로 둔다. 공개 BigWig로부터 재구성했으므로 저자가 학습에 사용한 중간 이진 행렬과의 완전 일치를 전제하지 않는다.
 - 공개된 NA18856과 NA18858의 H3K4me1 파일은 바이트 단위로 동일하다. 두 열 모두 유지하므로 같은 관측 신호가 두 번 반영된다.

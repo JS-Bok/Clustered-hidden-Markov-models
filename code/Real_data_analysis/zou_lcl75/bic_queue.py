@@ -17,14 +17,20 @@ import download
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-CHMM = sys.argv[1:2] == ["chmm"]
-RUN = "zou_lcl75_chmm_bic" if CHMM else "zou_lcl75_bic"
-HMM_DEST = ROOT / "results/zou_lcl75_bic"
+RUNS = {
+    "hmm": ("zou_lcl75_bic", "bic_fit.R"),
+    "chmm": ("zou_lcl75_chmm_bic", "bic_chmm.R"),
+    "chmm-refit": ("zou_lcl75_chmm_bic_n10_e6", "bic_refit.R"),
+}
+MODE = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in RUNS else "hmm"
+CHMM = MODE != "hmm"
+RUN, R_FILE = RUNS[MODE]
+HMM_DEST = ROOT / "results" / RUNS["hmm"][0]
 DEST = ROOT / "results" / RUN
 LOGS = ROOT / "logs" / RUN
 LOCK = DEST / ".batch.lock"
 STOP = DEST / ".stop"
-SCRIPT = str(HERE / ("bic_chmm.R" if CHMM else "bic_fit.R"))
+SCRIPT = str(HERE / R_FILE)
 ORDERS = tuple(range(100, 1, -1))
 JOBS, THREADS = 4, 22
 HMM_FIELDS = ("M","chromosomes","bins","features","iterations","converged","relative_change",
@@ -34,6 +40,9 @@ SUMMARY = ("states","groups","status","lambda","chromosomes","bins","features",
 CHMM_FIELDS = ("M","groups","M_minus_G","status","lambda","chmm_BIC","hmm_BIC","delta_vs_hmm",
                "chmm_loglik","hmm_loglik","df","chromosomes","bins","features")
 FIELDS = CHMM_FIELDS if CHMM else HMM_FIELDS
+REFIT_FIELDS = ("EM", "em_converged", "admm_at_cap", "admm_unconverged")
+if MODE == "chmm-refit":
+    FIELDS += REFIT_FIELDS
 SCORE = "chmm_BIC" if CHMM else "BIC"
 stopping = False
 
@@ -67,6 +76,24 @@ def hmm_result(m, base):
     if not valid or not model.is_file() or hashlib.md5(model.read_bytes()).hexdigest() != row["model_md5"]:
         raise ValueError(f"Inconsistent model or BIC in {path}. No overwrite.")
     return row
+
+
+def refit_stats(base, lam, row):
+    # Convergence is diagnostic only. Keep the same BIC ranking and lambda=0 rule.
+    path = base / "lambda.tsv"
+    with path.open(newline="", encoding="utf-8") as f:
+        steps = list(csv.DictReader(f, delimiter="\t", quoting=csv.QUOTE_NONE))
+    selected = [r for r in steps if r["selected"] == "TRUE"]
+    if not steps or len(selected) != int(lam > 0):
+        raise ValueError(f"Invalid lambda trace in {path}")
+    if not selected:
+        return dict.fromkeys(REFIT_FIELDS, "")
+    s = selected[0]
+    if not (float(s["lambda"]) == lam and abs(float(s["BIC"]) - float(row["chmm_BIC"])) < .001
+            and 2 <= int(s["EM"]) <= 30 and s["em_converged"] in ("TRUE", "FALSE")
+            and 0 <= int(s["admm_unconverged"]) <= int(s["admm_at_cap"]) <= int(s["EM"])):
+        raise ValueError(f"Selected lambda inconsistent with {path}")
+    return {k: s[k] for k in REFIT_FIELDS}
 
 
 def chmm_result(m):
@@ -106,6 +133,8 @@ def chmm_result(m):
     hashes = [f"{hashlib.md5(p.read_bytes()).hexdigest()} {p.name}" for p in files]
     if hashes != marker.read_text().splitlines():
         raise ValueError(f"Changed CHMM results in {base}. No overwrite.")
+    if MODE == "chmm-refit":
+        row.update(refit_stats(base, lam, row))
     return row
 
 
@@ -159,6 +188,8 @@ def active():
 
 
 def status():
+    if MODE == "chmm-refit":
+        print(f"{RUN}: Newton > 1e-10, EM tolerance 1e-6")
     bic_handover.inspect_previous()
     rows = collected()
     running = active()
@@ -169,6 +200,10 @@ def status():
         clustered = sum(r["status"]=="clustered" for r in rows.values())
         print("CHMM BIC batch:", state, f"finished={len(rows)}/{len(ORDERS)}",
               f"scored={len(rows)-len(bad)} clustered={clustered} running={running} fallback={bad}")
+        if MODE == "chmm-refit":
+            flagged = sorted(m for m, r in rows.items() if eligible(r) and
+                             (r["em_converged"] != "TRUE" or int(r["admm_unconverged"])))
+            print(f"Selected fits with incomplete EM or ADMM convergence: {flagged}")
     else:
         print("BIC batch:", state, f"finished={len(rows)}/{len(ORDERS)} converged={len(rows)-len(bad)}",
               f"running={running} nonconverged={bad}")
@@ -275,7 +310,7 @@ def schedule(rows, caches):
         for _, child in live.values():
             child.wait()
     if stopping:
-        log("Stopped. Resume with bic.sh chmm start." if CHMM else "Stopped. Resume with bic.sh start.")
+        log(f"Stopped. Resume with bic.sh {MODE} start." if CHMM else "Stopped. Resume with bic.sh start.")
         return 130
     rows = collected()
     final = publish(rows)
@@ -322,10 +357,13 @@ def main(action):
         except BlockingIOError:
             log("BIC batch is already active. No action.")
             return 0
-        other = HMM_DEST if CHMM else ROOT / "results/zou_lcl75_chmm_bic"
-        if (bic_handover.busy(other / ".batch.lock") or
-                any(bic_handover.busy(other / f"M{m}/.fit.lock") for m in ORDERS)):
-            raise RuntimeError(f"Another BIC batch is active in {other}. No new launch.")
+        for mode, (name, _) in RUNS.items():
+            if mode == MODE:
+                continue
+            other = HMM_DEST if mode == "hmm" else ROOT / "results" / name
+            if (bic_handover.busy(other / ".batch.lock") or
+                    any(bic_handover.busy(other / f"M{m}/.fit.lock") for m in ORDERS)):
+                raise RuntimeError(f"Another BIC batch is active in {other}. No new launch.")
         if active():
             raise RuntimeError("A BIC worker is still active. No new launch.")
         STOP.unlink(missing_ok=True)
