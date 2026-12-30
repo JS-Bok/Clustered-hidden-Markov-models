@@ -10,9 +10,15 @@ usage() {
   echo "       bash $here/bic.sh {chmm|chmm-refit} {status|check|start|stop}" >&2
   echo "       bash $here/bic.sh two-marks {status|check|switch|start|stop}" >&2
   echo "       bash $here/bic.sh init {status|check|start|after-two-marks|stop}" >&2
+  echo "       bash $here/bic.sh method2 {status|check|start|stop}" >&2
   exit 2
 }
-if [[ $# -gt 0 && $1 == init ]]; then
+if [[ $# -gt 0 && $1 == method2 ]]; then
+  runner+=("$1")
+  log=logs/zou_lcl75_method2.log
+  shift
+  [[ $# == 1 && $1 != switch ]] || usage
+elif [[ $# -gt 0 && $1 == init ]]; then
   runner+=("$1")
   log=logs/zou_lcl75_init.log
   shift

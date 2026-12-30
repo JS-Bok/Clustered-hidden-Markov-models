@@ -4,6 +4,7 @@
 
 | 목적 | 실행 파일 | 동시 작업 × 스레드 | `switch`가 중단할 수 있는 기존 작업 |
 |---|---|---|---|
+| 세 표지 Method 2의 100→2상태 HMM 및 CHMM BIC 비교 | `bic.sh method2` | 최대 4 × 22 | 중단 없음 |
 | 세 표지의 80·100상태에서 초기화 방법 1·2 비교 | `bic.sh init` | 최대 4 × 22 | 중단 없음. 두 표지 작업 종료까지 대기 가능 |
 | H3K27ac + H3K4me1의 40·60·80·100상태 HMM → CHMM 적합 | `bic.sh two-marks` | 4 × 22 | `chmm-refit` 배치만 |
 | Newton 하한과 EM 허용오차를 조정한 CHMM 2~100상태 재적합 | `bic.sh chmm-refit` | 4 × 22 | `switch` 사용 불가 |
@@ -14,6 +15,32 @@
 **이전 작업을 유지하려면 `start`를 사용한다.** 중단 대상 작업이 남아 있으면 시작을 보류한다. `switch`는 `status`로 대상을 확인한 뒤 사용한다. `start`와 지원되는 `switch` 명령은 `nohup`으로 실행한다. 접수 메시지 이후 로그에서 실제 시작 여부를 확인한다.
 
 Linux의 Rscript, 기존 CHMMs 패키지, Rcpp 빌드 환경, OpenMP, Python 3.8 이상, `flock`과 `nohup`을 사용한다. 자료를 받으려면 `curl`도 필요하다. 저장소의 `code/Functions/`와 이 폴더, `epiatlas18/restart_3jobs.py`가 필요하다. 추가 Python 패키지는 사용하지 않는다.
+
+## Method 2로 100상태부터 2상태까지 적합
+
+기존 LCL 75명의 세 표지 전체를 사용한다. 상태 수 M마다 전체 출현 빈도가 높은 양성 패턴 M−1개와 배경 1개를 선택한다. 순위는 한 번만 계산하고, 초기 전이행렬은 아래 Method 2 규칙으로 M마다 새로 계산한다. 각 M에서 공용 `EM_MLE`로 HMM을 적합한 뒤 그 결과로 공용 `EM_MPLE`를 시작한다. λ 후보 60개와 조기 종료, EM 및 ADMM 설정은 앞선 80·100상태 분석과 같다.
+
+```bash
+p=code/Real_data_analysis/zou_lcl75/bic.sh
+bash "$p" method2 start
+bash "$p" method2 status
+tail -n 20 -F logs/zou_lcl75_method2.log
+```
+
+- `start`에 사전 검사와 `nohup`이 포함되어 있다. 따로 확인하려면 `bash "$p" method2 check`를 사용한다. 검사만 할 때는 기존 적합 결과를 복사하지 않는다.
+- 첫 실행 시 `results/zou_lcl75_init/method2/`의 100·80상태 HMM과 CHMM을 검사한 뒤 새 폴더로 복사한다. 기존 결과는 보존한다. 두 건이 모두 검증되면 `2/99`에서 시작해 M=99, 98, 97, 96부터 97건을 적합한다. 완료 표시가 없는 M은 새로 적합한다. 입력, 추정 코드 또는 완료 파일 검증에 실패하면 로그를 확인한다.
+- 동시 작업은 기본 4개이며 각각 22스레드를 쓴다. 작업 수를 줄이려면 시작할 때 `LCL_METHOD2_JOBS=2 bash "$p" method2 start`처럼 1~4를 지정한다. 다른 배치가 진행 중이면 중단하지 않고 시작을 보류한다.
+- 중단은 `bash "$p" method2 stop`, 재개는 `idle` 확인 후 같은 `start` 명령을 쓴다. 완료한 M은 검증 후 건너뛴다. HMM은 마지막 저장 반복에서, CHMM은 저장된 HMM에서 λ 탐색을 재개한다. 아직 선택된 CHMM 파일이 없으면 첫 λ부터 다시 계산한다. M별 로그는 `logs/zou_lcl75_method2/M99.log` 등이다.
+
+결과는 `results/zou_lcl75_method2/`에 저장한다.
+
+| 파일 | 내용 |
+|---|---|
+| `bic.tsv` | 완료한 상태 수별 HMM·CHMM BIC, λ, 전이행 수 G, 감소량 M−G, EM·ADMM 진단. λ=0이면 CHMM BIC와 G는 공란이다. |
+| `comparison.tsv` | 같은 M에서 기존 초기화와 Method 2 비교. 기존 자료의 서명과 완료 파일이 일치할 때만 `original`을 추가한다. |
+| `best_hmm.tsv`, `best.tsv` | 99건 완료 후 각각 HMM과 양의 λ를 선택한 CHMM의 최소 BIC. CHMM은 선택한 행의 `em_converged`와 `admm_unconverged`를 함께 확인한다. |
+| `bic.pdf`, `failures.tsv` | 배치 종료 시의 BIC 그림과 이번 실행에서 실패한 M 목록. |
+| `ranked_patterns.tsv`, `hmm/M99/`, `M99/` 등 | 전체 빈도 상위 99개 패턴, 각 M의 초기값·HMM과 체크포인트, CHMM과 λ별 진단·군집·전이행 2-norm 거리. |
 
 ## 세 표지의 초기화 방법 비교
 

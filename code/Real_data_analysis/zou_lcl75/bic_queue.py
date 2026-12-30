@@ -1,6 +1,7 @@
 """Four independent LCL fits at a time. Statistical work stays in the project R functions."""
 import csv
 import fcntl
+from functools import lru_cache
 import hashlib
 import math
 import os
@@ -23,12 +24,14 @@ RUNS = {
     "chmm-refit": ("zou_lcl75_chmm_bic_n10_e6", "bic_refit.R"),
     "two-marks": ("zou_lcl75_ac_me1", "bic_two_marks.R"),
     "init": ("zou_lcl75_init", "bic_init.R"),
+    "method2": ("zou_lcl75_method2", "bic_method2.R"),
 }
 MODE = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in RUNS else "hmm"
 CHMM = MODE != "hmm"
 TWO_MARKS = MODE == "two-marks"
 INIT = MODE == "init"
-TRACE = MODE in ("chmm-refit", "two-marks", "init")
+METHOD2 = MODE == "method2"
+TRACE = MODE in ("chmm-refit", "two-marks", "init", "method2")
 FEATURES = 150 if TWO_MARKS else 225
 RUN, R_FILE = RUNS[MODE]
 HMM_DEST = ROOT / "results" / RUNS["hmm"][0]
@@ -43,9 +46,11 @@ INIT_TASKS = tuple((method, m) for m in (100, 80) for method in ("method1", "met
 JOBS, THREADS = 4, 22
 if INIT:
     ORDERS = INIT_TASKS
-    jobs = os.environ.get("LCL_INIT_JOBS", "4")
+if INIT or METHOD2:
+    setting = "LCL_METHOD2_JOBS" if METHOD2 else "LCL_INIT_JOBS"
+    jobs = os.environ.get(setting, "4")
     if jobs not in ("1", "2", "3", "4"):
-        raise SystemExit("LCL_INIT_JOBS must be 1, 2, 3 or 4.")
+        raise SystemExit(f"{setting} must be 1, 2, 3 or 4.")
     JOBS = int(jobs)
 HMM_FIELDS = ("M","chromosomes","bins","features","iterations","converged","relative_change",
           "loglik","df","BIC","distinct_rows","model_md5")
@@ -57,7 +62,7 @@ FIELDS = CHMM_FIELDS if CHMM else HMM_FIELDS
 REFIT_FIELDS = ("EM", "em_converged", "admm_at_cap", "admm_unconverged")
 if TRACE:
     FIELDS += REFIT_FIELDS
-if INIT:
+if INIT or METHOD2:
     FIELDS = ("method",) + FIELDS + ("hmm_iterations",)
 SCORE = "chmm_BIC" if CHMM else "BIC"
 stopping = False
@@ -78,7 +83,7 @@ def folder(task):
 def hmm_folder(task):
     if INIT:
         return DEST / task[0] / "hmm" / f"M{task[1]}"
-    return (DEST / "hmm" if TWO_MARKS else HMM_DEST) / f"M{task}"
+    return (DEST / "hmm" if TWO_MARKS or METHOD2 else HMM_DEST) / f"M{task}"
 
 
 def hmm_result(m, base):
@@ -168,7 +173,7 @@ def read_chmm(m, base, source, trace, method=None):
 def result(task):
     if not CHMM:
         return hmm_result(task, folder(task))
-    method, m = task if INIT else (None, task)
+    method, m = task if INIT else ("method2" if METHOD2 else None, task)
     return read_chmm(m, folder(task), hmm_folder(task), TRACE, method)
 
 
@@ -215,12 +220,21 @@ def original_fit(m):
     return read_chmm(m, old / f"M{m}", HMM_DEST / f"M{m}", False, "original")
 
 
+# A sweep republishes its comparison after each order. The reference is
+# read-only for the lifetime of this controller and rechecked on restart.
+if METHOD2:
+    original_fit = lru_cache(maxsize=None)(original_fit)
+
+
 def compare_starts(rows):
     fields = ("M","method","hmm_loglik","hmm_gap","hmm_BIC","hmm_iterations",
               "status","lambda","groups","M_minus_G","chmm_loglik","chmm_BIC",
               "em_converged","admm_unconverged")
     report = []
-    for m in sorted({size for _, size in INIT_TASKS}):
+    if METHOD2:
+        rows = {("method2", m): r for m, r in rows.items()}
+    tasks = tuple(rows) if METHOD2 else INIT_TASKS
+    for m in sorted({size for _, size in tasks}):
         available = []
         try:
             reference = original_fit(m)
@@ -228,7 +242,7 @@ def compare_starts(rows):
                 available.append(reference)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             log(f"Skipping optional original M={m}: {exc}")
-        available.extend(rows[t] for t in INIT_TASKS if t[1]==m and t in rows)
+        available.extend(rows[t] for t in tasks if t[1]==m and t in rows)
         if available:
             peak = max(float(r["hmm_loglik"]) for r in available)
             for row in available:
@@ -249,7 +263,11 @@ def publish(rows):
     write_table("bic.tsv", FIELDS + ("delta_BIC",), report)
     final = len(rows) == len(ORDERS) and (CHMM or all(eligible(r) for r in rows.values()))
     write_table("best.tsv", FIELDS, [best] if final and best else [])
-    if INIT:
+    if METHOD2:
+        best_hmm = min(rows.values(), key=lambda r: (float(r["hmm_BIC"]), int(r["M"])), default=None)
+        keys = ("M","hmm_loglik","hmm_BIC","hmm_iterations")
+        write_table("best_hmm.tsv", keys, [{k: best_hmm[k] for k in keys}] if final else [])
+    if INIT or METHOD2:
         compare_starts(rows)
     return final
 
@@ -267,6 +285,8 @@ def status():
     if INIT:
         print(f"{RUN}: 225 tracks, method1=run bins, method2=all bins, M=80/100, HMM -> CHMM")
         print("two-marks:", "active" if batch_busy(ROOT / "results" / RUNS["two-marks"][0]) else "idle")
+    if METHOD2:
+        print(f"{RUN}: 225 tracks, method2=all bins, M=100..2, HMM -> CHMM, {THREADS} threads per fit")
     bic_handover.inspect_previous()
     rows = collected()
     running = active()
@@ -285,7 +305,7 @@ def status():
         print("BIC batch:", state, f"finished={len(rows)}/{len(ORDERS)} converged={len(rows)-len(bad)}",
               f"running={running} nonconverged={bad}")
     for m in running:
-        if TWO_MARKS or INIT:
+        if TWO_MARKS or INIT or METHOD2:
             base = hmm_folder(m)
             phase = "CHMM" if (base / "summary.tsv").is_file() else "HMM"
             trace = base / "hmm_iterations.tsv"
@@ -323,7 +343,7 @@ def preflight(mode, cache):
     env = dict(os.environ, LCL_BIC_CACHE=cache)
     env.pop("LCL_BIC_COLUMNS_OK", None)
     if not (download.DATA/"ready.rds").exists() and not (HMM_DEST/"ready.rds").exists():
-        if TWO_MARKS or INIT:
+        if TWO_MARKS or INIT or METHOD2:
             raise RuntimeError("Missing the original 225-track ready.rds. No stop or new fits.")
         if CHMM:
             raise RuntimeError("Missing the packed HMM input. No rebuild or HMM refit.")
@@ -515,6 +535,8 @@ def main(action):
                 Path(path).mkdir()
             if INIT:
                 log("Checking all 225 tracks and the four independent HMM starts.")
+            elif METHOD2:
+                log("Checking 225 tracks and Method 2, M=100..2. Checking prior M100/M80 for reuse.")
             elif TWO_MARKS:
                 log("Checking H3K27ac + H3K4me1, seeds and R engine before any stop.")
             else:
@@ -525,6 +547,8 @@ def main(action):
                 status()
                 log("Checks passed. No previous jobs stopped.")
                 return 0
+            if METHOD2:
+                log(f"Verified {len(rows)}/{len(ORDERS)} completed orders, {len(ORDERS)-len(rows)} pending.")
             publish(rows)
             if stopping or STOP.is_file():
                 return 130
