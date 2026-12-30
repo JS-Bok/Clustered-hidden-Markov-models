@@ -4,6 +4,7 @@
 
 | 목적 | 실행 파일 | 동시 작업 × 스레드 | `switch`가 중단할 수 있는 기존 작업 |
 |---|---|---|---|
+| 세 표지의 80·100상태에서 초기화 방법 1·2 비교 | `bic.sh init` | 최대 4 × 22 | 중단 없음. 두 표지 작업 종료까지 대기 가능 |
 | H3K27ac + H3K4me1의 40·60·80·100상태 HMM → CHMM 적합 | `bic.sh two-marks` | 4 × 22 | `chmm-refit` 배치만 |
 | Newton 하한과 EM 허용오차를 조정한 CHMM 2~100상태 재적합 | `bic.sh chmm-refit` | 4 × 22 | `switch` 사용 불가 |
 | 저장된 HMM에서 시작하는 CHMM 2~100상태의 BIC 비교 | `bic.sh chmm` | 4 × 22 | `switch` 사용 불가 |
@@ -13,6 +14,46 @@
 **이전 작업을 유지하려면 `start`를 사용한다.** 중단 대상 작업이 남아 있으면 시작을 보류한다. `switch`는 `status`로 대상을 확인한 뒤 사용한다. `start`와 지원되는 `switch` 명령은 `nohup`으로 실행한다. 접수 메시지 이후 로그에서 실제 시작 여부를 확인한다.
 
 Linux의 Rscript, 기존 CHMMs 패키지, Rcpp 빌드 환경, OpenMP, Python 3.8 이상, `flock`과 `nohup`을 사용한다. 자료를 받으려면 `curl`도 필요하다. 저장소의 `code/Functions/`와 이 폴더, `epiatlas18/restart_3jobs.py`가 필요하다. 추가 Python 패키지는 사용하지 않는다.
+
+## 세 표지의 초기화 방법 비교
+
+기존 Zou LCL 75명의 H3K27ac, H3K4me1, H3K4me3를 모두 사용한다. 입력은 225열, hg19 chr1–22의 200 bp 구간 14,405,156개다. `data/zou_lcl75/ready.rds` 또는 `results/zou_lcl75_bic/ready.rds`와 기존 검증 파일을 읽는다. 추가 다운로드는 필요 없다.
+
+| 방법 | 양성 패턴 순위 | 80상태 | 100상태 |
+|---|---|---|---|
+| `method1` | 같은 양성 패턴이 2회 이상 연속한 구간의 총 bin 수 | 79개 + 배경 | 99개 + 배경 |
+| `method2` | 단독으로 관측된 경우까지 포함한 전체 bin 수 | 79개 + 배경 | 99개 + 배경 |
+
+두 방법 모두 염색체별로 집계한 빈도를 합산한다. 동률이면 기존 225열 순서로 패턴을 사전순 정렬한다. 초기 emission은 선택 패턴의 1에 0.90, 0에 0.01을 부여한다. 배경은 모든 열이 0인 패턴이다.
+
+**초기 전이행렬**은 두 방법 모두 염색체 안의 인접 구간 14,405,134쌍으로 계산한다. 선택된 패턴과 정확히 일치하면 해당 상태에 가중치 1을 준다. 나머지는 상태별 Bernoulli likelihood를 합이 1이 되도록 정규화한다. 인접한 두 가중치 벡터의 외적을 모두 합친 뒤 행별로 정규화하고 기존과 같이 `0.98 × 전이확률 + 0.02/M`을 적용한다. 이 가중치는 초기화에만 사용한다.
+
+**서버 실행**은 저장소 루트에서 다음과 같이 한다. 두 표지 작업이 진행 중이면 잠금이 풀릴 때까지 기다리고, 이미 끝났다면 바로 사전 검사를 시작한다. `nohup`이 내장돼 있다.
+
+```bash
+p=code/Real_data_analysis/zou_lcl75/bic.sh
+bash "$p" init after-two-marks
+bash "$p" init status
+tail -F logs/zou_lcl75_init.log
+```
+
+기본값은 4작업 × 22스레드다. 동시 작업 수를 줄이려면 위 실행 명령 대신 `LCL_INIT_JOBS=2 bash "$p" init after-two-marks`처럼 1~4 사이 값을 지정한다. 작업 수를 줄여도 네 조합은 모두 실행한다.
+
+```bash
+# 필요에 따라 한 줄씩 실행한다.
+bash "$p" init check      # 입력, 초기 패턴, 2상태 HMM 한 단계만 검사
+bash "$p" init start      # 다른 배치가 없을 때 시작 또는 재개
+bash "$p" init stop       # 이 배치의 대기 또는 실행만 중단
+tail -n 20 logs/zou_lcl75_init/method2_M100.log
+```
+
+각 조합은 새 HMM을 학습한 뒤 해당 HMM에서 CHMM을 시작한다. 공용 EM_MLE와 EM_MPLE의 기존 설정을 사용한다. HMM은 허용오차 10⁻⁶, 최대 1,000회다. CHMM은 Newton 기준 `A_vec > 1e-6`, EM 허용오차 10⁻⁵, 최대 30회, ADMM 최대 100회이며 기존 λ 후보 60개와 조기 종료 규칙을 따른다. HMM은 매 EM 반복 후 저장한다. 재개 시 완료한 조합은 검증 후 건너뛴다. 미완료 HMM은 마지막 저장 지점에서, 중단된 CHMM은 해당 HMM에서 λ 탐색 첫 단계부터 재개한다.
+
+**결과**는 `results/zou_lcl75_init/`에 저장한다.
+
+- `comparison.tsv`는 같은 M에서 초기화별 결과를 비교한다. 입력과 추정 코드가 일치하고 파일 검증을 통과한 기존 세 표지 HMM·CHMM이 있으면 `original`로 함께 표시한다. `hmm_gap`은 해당 M에서 현재까지 가장 높은 HMM 로그우도에서 해당 행의 로그우도를 뺀 값이다. 0인 행이 가장 높다.
+- `bic.tsv`는 이번 네 조합만 담는다. `groups`는 서로 다른 전이행 수 G, `M_minus_G`는 감소한 행 수다. λ=0이면 CHMM BIC와 G를 비운다. `best.tsv`는 네 조합을 완료한 뒤 양의 λ 중 CHMM BIC가 가장 낮은 조합을 표시한다. 수렴 여부는 별도로 확인한다.
+- `method1/hmm/M80/` 등에는 `initial_patterns.tsv`, `initial_transitions.tsv`, `initial_A.tsv`, HMM 및 반복 기록을 저장한다. `method1/M80/` 등에는 CHMM 결과와 `lambda.tsv`를 저장한다. 선택된 λ에서 `em_converged=TRUE`와 `admm_unconverged=0`을 확인한다. 기존 분석에 없던 수렴 기록은 비교표에서 공란이다.
 
 ## 두 표지로 40·60·80·100상태 HMM과 CHMM 적합
 

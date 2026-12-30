@@ -22,11 +22,13 @@ RUNS = {
     "chmm": ("zou_lcl75_chmm_bic", "bic_chmm.R"),
     "chmm-refit": ("zou_lcl75_chmm_bic_n10_e6", "bic_refit.R"),
     "two-marks": ("zou_lcl75_ac_me1", "bic_two_marks.R"),
+    "init": ("zou_lcl75_init", "bic_init.R"),
 }
 MODE = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in RUNS else "hmm"
 CHMM = MODE != "hmm"
 TWO_MARKS = MODE == "two-marks"
-TRACE = MODE in ("chmm-refit", "two-marks")
+INIT = MODE == "init"
+TRACE = MODE in ("chmm-refit", "two-marks", "init")
 FEATURES = 150 if TWO_MARKS else 225
 RUN, R_FILE = RUNS[MODE]
 HMM_DEST = ROOT / "results" / RUNS["hmm"][0]
@@ -37,7 +39,14 @@ STOP = DEST / ".stop"
 SCRIPT = str(HERE / R_FILE)
 ALL_ORDERS = tuple(range(100, 1, -1))
 ORDERS = (100, 80, 60, 40) if TWO_MARKS else ALL_ORDERS
+INIT_TASKS = tuple((method, m) for m in (100, 80) for method in ("method1", "method2"))
 JOBS, THREADS = 4, 22
+if INIT:
+    ORDERS = INIT_TASKS
+    jobs = os.environ.get("LCL_INIT_JOBS", "4")
+    if jobs not in ("1", "2", "3", "4"):
+        raise SystemExit("LCL_INIT_JOBS must be 1, 2, 3 or 4.")
+    JOBS = int(jobs)
 HMM_FIELDS = ("M","chromosomes","bins","features","iterations","converged","relative_change",
           "loglik","df","BIC","distinct_rows","model_md5")
 SUMMARY = ("states","groups","status","lambda","chromosomes","bins","features",
@@ -48,6 +57,8 @@ FIELDS = CHMM_FIELDS if CHMM else HMM_FIELDS
 REFIT_FIELDS = ("EM", "em_converged", "admm_at_cap", "admm_unconverged")
 if TRACE:
     FIELDS += REFIT_FIELDS
+if INIT:
+    FIELDS = ("method",) + FIELDS + ("hmm_iterations",)
 SCORE = "chmm_BIC" if CHMM else "BIC"
 stopping = False
 
@@ -56,8 +67,18 @@ def log(*args):
     print(time.strftime("%F %T"), *args, flush=True)
 
 
-def folder(m):
-    return DEST / f"M{m}"
+def job_name(task):
+    return f"{task[0]}_M{task[1]}" if INIT else f"M{task}"
+
+
+def folder(task):
+    return DEST / task[0] / f"M{task[1]}" if INIT else DEST / f"M{task}"
+
+
+def hmm_folder(task):
+    if INIT:
+        return DEST / task[0] / "hmm" / f"M{task[1]}"
+    return (DEST / "hmm" if TWO_MARKS else HMM_DEST) / f"M{task}"
 
 
 def hmm_result(m, base):
@@ -101,8 +122,7 @@ def refit_stats(base, lam, row):
     return {k: s[k] for k in REFIT_FIELDS}
 
 
-def chmm_result(m):
-    base = folder(m)
+def read_chmm(m, base, source, trace, method=None):
     marker = base / "complete.md5"
     if not marker.is_file():
         return None
@@ -112,7 +132,7 @@ def chmm_result(m):
     if len(rows) != 1 or tuple(rows[0]) != SUMMARY or None in rows[0].values():
         raise ValueError(f"Malformed {path}")
     row = rows[0]
-    hmm = hmm_result(m, (DEST / "hmm" if TWO_MARKS else HMM_DEST) / f"M{m}")
+    hmm = hmm_result(m, source)
     if (not hmm or hmm["converged"] != "TRUE" or int(row["states"]) != m
             or any(row[k] != hmm[k] for k in ("bins","features","chromosomes"))
             or abs(float(row["hmm_BIC"]) - float(hmm["BIC"])) >= 0.001
@@ -138,13 +158,18 @@ def chmm_result(m):
     hashes = [f"{hashlib.md5(p.read_bytes()).hexdigest()} {p.name}" for p in files]
     if hashes != marker.read_text().splitlines():
         raise ValueError(f"Changed CHMM results in {base}. No overwrite.")
-    if TRACE:
+    if trace:
         row.update(refit_stats(base, lam, row))
+    if method:
+        row.update(method=method, hmm_iterations=hmm["iterations"])
     return row
 
 
-def result(m):
-    return chmm_result(m) if CHMM else hmm_result(m, folder(m))
+def result(task):
+    if not CHMM:
+        return hmm_result(task, folder(task))
+    method, m = task if INIT else (None, task)
+    return read_chmm(m, folder(task), hmm_folder(task), TRACE, method)
 
 
 def collected():
@@ -171,20 +196,61 @@ def eligible(row):
 
 def leading(rows):
     ok = (r for r in rows.values() if eligible(r))
-    return min(ok, key=lambda r: (float(r[SCORE]),int(r["M"])), default=None)
+    return min(ok, key=lambda r: (float(r[SCORE]),int(r["M"]),r.get("method","")), default=None)
+
+
+def original_fit(m):
+    # Optional, read-only reference. Never use its parameters to start a new fit.
+    old = ROOT / "results" / RUNS["chmm"][0]
+    keys = [base / "analysis.key" for base in (DEST, HMM_DEST, old)]
+    if not all(p.is_file() for p in keys):
+        return None
+    current, hmm, chmm = [p.read_text().splitlines() for p in keys]
+    # Match the packed input and all shared estimation sources. The first four
+    # CHMM key lines cover the HMM key, EM_MPLE.R, bic_chmm.R and fit.R.
+    if (not hmm or not hmm[0].startswith("input ") or not set(hmm).issubset(current)
+            or len(chmm) < 4 or chmm[0].split(" ",1)[0] != hashlib.md5(keys[1].read_bytes()).hexdigest()
+            or any("input " + line not in current for line in chmm[1:4])):
+        return None
+    return read_chmm(m, old / f"M{m}", HMM_DEST / f"M{m}", False, "original")
+
+
+def compare_starts(rows):
+    fields = ("M","method","hmm_loglik","hmm_gap","hmm_BIC","hmm_iterations",
+              "status","lambda","groups","M_minus_G","chmm_loglik","chmm_BIC",
+              "em_converged","admm_unconverged")
+    report = []
+    for m in sorted({size for _, size in INIT_TASKS}):
+        available = []
+        try:
+            reference = original_fit(m)
+            if reference:
+                available.append(reference)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log(f"Skipping optional original M={m}: {exc}")
+        available.extend(rows[t] for t in INIT_TASKS if t[1]==m and t in rows)
+        if available:
+            peak = max(float(r["hmm_loglik"]) for r in available)
+            for row in available:
+                item = {k: row.get(k,"") for k in fields}
+                item["hmm_gap"] = peak - float(row["hmm_loglik"])
+                report.append(item)
+    write_table("comparison.tsv", fields, report)
 
 
 def publish(rows):
     # A lambda=0 return completes an order but contributes no CHMM score.
     best = leading(rows)
     report = []
-    for m in sorted(rows):
+    for m in sorted(rows, key=(lambda job: (job[1],job[0])) if INIT else None):
         row = rows[m]
         diff = float(row[SCORE]) - float(best[SCORE]) if eligible(row) else ("" if CHMM else "NA")
         report.append(dict(row, delta_BIC=diff))
     write_table("bic.tsv", FIELDS + ("delta_BIC",), report)
     final = len(rows) == len(ORDERS) and (CHMM or all(eligible(r) for r in rows.values()))
     write_table("best.tsv", FIELDS, [best] if final and best else [])
+    if INIT:
+        compare_starts(rows)
     return final
 
 
@@ -198,6 +264,9 @@ def status():
     if TWO_MARKS:
         print(f"{RUN}: H3K27ac + H3K4me1, 75 donors, HMM -> CHMM, {JOBS} x {THREADS} threads")
         print("chmm-refit:", "active" if batch_busy(ROOT / "results" / RUNS["chmm-refit"][0]) else "idle")
+    if INIT:
+        print(f"{RUN}: 225 tracks, method1=run bins, method2=all bins, M=80/100, HMM -> CHMM")
+        print("two-marks:", "active" if batch_busy(ROOT / "results" / RUNS["two-marks"][0]) else "idle")
     bic_handover.inspect_previous()
     rows = collected()
     running = active()
@@ -216,13 +285,13 @@ def status():
         print("BIC batch:", state, f"finished={len(rows)}/{len(ORDERS)} converged={len(rows)-len(bad)}",
               f"running={running} nonconverged={bad}")
     for m in running:
-        if TWO_MARKS:
-            base = DEST / "hmm" / f"M{m}"
+        if TWO_MARKS or INIT:
+            base = hmm_folder(m)
             phase = "CHMM" if (base / "summary.tsv").is_file() else "HMM"
             trace = base / "hmm_iterations.tsv"
             if phase == "HMM" and trace.is_file():
                 phase += " EM=" + trace.read_text().strip().splitlines()[-1].split("\t")[1]
-            print(f"  M={m} {phase} log={LOGS}/M{m}.log")
+            print(f"  {job_name(m)} {phase} log={LOGS}/{job_name(m)}.log")
             continue
         if CHMM:
             print(f"  M={m} log={LOGS}/M{m}.log")
@@ -232,7 +301,8 @@ def status():
         print(f"  M={m} EM={it} log={LOGS}/M{m}.log")
     if best:
         label = "Selected" if len(rows)==len(ORDERS) and (CHMM or not bad) else "Provisional"
-        print(f"{label} M={best['M']} BIC={best[SCORE]}")
+        method = best["method"] + " " if INIT else ""
+        print(f"{label} {method}M={best['M']} BIC={best[SCORE]}")
     elif CHMM and rows:
         print("No positive lambda selected among completed orders.")
     failed = DEST / "failures.tsv"
@@ -248,12 +318,12 @@ def preflight(mode, cache):
     allowed = len(os.sched_getaffinity(0))
     log(f"{JOBS} jobs x {THREADS} threads, {allowed} logical CPUs visible to this process")
     if allowed < JOBS*THREADS:
-        log("WARNING: fewer than 88 logical CPUs available. The jobs will share CPUs.")
+        log(f"WARNING: fewer than {JOBS*THREADS} logical CPUs available. The jobs will share CPUs.")
     download.validate_manifest()
     env = dict(os.environ, LCL_BIC_CACHE=cache)
     env.pop("LCL_BIC_COLUMNS_OK", None)
     if not (download.DATA/"ready.rds").exists() and not (HMM_DEST/"ready.rds").exists():
-        if TWO_MARKS:
+        if TWO_MARKS or INIT:
             raise RuntimeError("Missing the original 225-track ready.rds. No stop or new fits.")
         if CHMM:
             raise RuntimeError("Missing the packed HMM input. No rebuild or HMM refit.")
@@ -265,15 +335,16 @@ def preflight(mode, cache):
     subprocess.run(["Rscript", SCRIPT, mode], check=True, env=env, stdin=subprocess.DEVNULL)
 
 
-def launch(m, slot, cache):
-    folder(m).mkdir(exist_ok=True)
-    path = LOGS / f"M{m}.log"
-    cmd = ["flock","-n","-E","73","-F",str(folder(m)/".fit.lock"),
-           "Rscript",SCRIPT,"fit",str(m)]
+def launch(task, slot, cache):
+    folder(task).mkdir(parents=True, exist_ok=True)
+    path = LOGS / f"{job_name(task)}.log"
+    args = [task[0], str(task[1])] if INIT else [str(task)]
+    cmd = ["flock","-n","-E","73","-F",str(folder(task)/".fit.lock"),
+           "Rscript",SCRIPT,"fit",*args]
     with path.open("ab") as f:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
                                 env=dict(os.environ, LCL_BIC_CACHE=cache))
-    log(f"slot={slot+1} M={m} PID={proc.pid} log={path}")
+    log(f"slot={slot+1} {job_name(task)} PID={proc.pid} log={path}")
     return proc
 
 
@@ -286,7 +357,8 @@ def schedule(rows, caches):
     # Long jobs first. Refill individual slots immediately, with no barrier between waves.
     pending = [m for m in ORDERS if m not in rows]
     live, failures = {}, []
-    write_table("failures.tsv", ("M","exit","details"), failures)
+    failure_fields = ("method","M","exit","details") if INIT else ("M","exit","details")
+    write_table("failures.tsv", failure_fields, failures)
     try:
         while live or pending:
             if STOP.is_file():
@@ -305,16 +377,17 @@ def schedule(rows, caches):
                     try:
                         row = result(m)
                         if rc or not row:
-                            raise RuntimeError(f"See {LOGS}/M{m}.log")
+                            raise RuntimeError(f"See {LOGS}/{job_name(m)}.log")
                     except (OSError,ValueError,RuntimeError) as exc:
-                        failures.append(dict(M=m,exit=rc,details=str(exc)))
-                        write_table("failures.tsv", ("M","exit","details"), failures)
-                        log(f"M={m} failed: {exc}")
+                        task = dict(method=m[0], M=m[1]) if INIT else dict(M=m)
+                        failures.append(dict(task,exit=rc,details=str(exc)))
+                        write_table("failures.tsv", failure_fields, failures)
+                        log(f"{job_name(m)} failed: {exc}")
                     else:
                         rows[m] = row
                         publish(rows)
                         detail = row["status"] if CHMM else f"converged={row['converged']}"
-                        log(f"{len(rows)}/{len(ORDERS)} M={m} BIC={row[SCORE]} {detail}")
+                        log(f"{len(rows)}/{len(ORDERS)} {job_name(m)} BIC={row[SCORE]} {detail}")
                 if pending and not stopping:
                     m = pending.pop(0)
                     live[slot] = (m, launch(m, slot, caches[slot]))
@@ -332,7 +405,7 @@ def schedule(rows, caches):
         return 130
     rows = collected()
     final = publish(rows)
-    if (CHMM and rows) or leading(rows):
+    if not INIT and ((CHMM and rows) or leading(rows)):
         subprocess.run(["Rscript",SCRIPT,"plot"], stdin=subprocess.DEVNULL, check=True)
     if not final or failures:
         log(f"INCOMPLETE: {len(rows)}/{len(ORDERS)} fits, failures={len(failures)}. Check bic.tsv and failures.tsv.")
@@ -344,6 +417,9 @@ def schedule(rows, caches):
         if not best:
             log("DONE. No positive lambda selected. No CHMM minimum.")
             return 0
+    if INIT:
+        log(f"DONE {len(rows)}/{len(ORDERS)}. Minimum CHMM BIC: {best['method']} M={best['M']} BIC={best[SCORE]}")
+        return 0
     log(f"DONE {len(rows)}/{len(ORDERS)}. Minimum BIC at M={best['M']} BIC={best[SCORE]}")
     if int(best["M"]) in (min(ORDERS),max(ORDERS)):
         log("Minimum is at the search boundary. Interpret within the tested range.")
@@ -352,8 +428,12 @@ def schedule(rows, caches):
 
 def batch_busy(base):
     # Other sweeps may have workers outside this run's four orders.
-    return bool(bic_handover.busy(base / ".batch.lock") or
-                any(bic_handover.busy(base / f"M{m}/.fit.lock") for m in ALL_ORDERS))
+    if bic_handover.busy(base / ".batch.lock"):
+        return True
+    if base.name == RUNS["init"][0]:
+        return any(bic_handover.busy(base / method / f"M{m}/.fit.lock")
+                   for method, m in INIT_TASKS)
+    return any(bic_handover.busy(base / f"M{m}/.fit.lock") for m in ALL_ORDERS)
 
 
 def check_other_batches(allow_refit=False):
@@ -397,7 +477,12 @@ def main(action):
         else:
             log("No BIC controller is active.")
         return 0
-    if action not in ("start","switch","check") or (CHMM and not TWO_MARKS and action=="switch"):
+    allowed = {"start","check"}
+    if not CHMM or TWO_MARKS:
+        allowed.add("switch")
+    if INIT:
+        allowed.add("after-two-marks")
+    if action not in allowed:
         raise SystemExit("Use bic.sh")
     DEST.mkdir(parents=True,exist_ok=True)
     LOGS.mkdir(parents=True,exist_ok=True)
@@ -407,17 +492,30 @@ def main(action):
         except BlockingIOError:
             log("BIC batch is already active. No action.")
             return 0
-        check_other_batches(allow_refit=action in ("switch","check"))
         if active():
             raise RuntimeError("A BIC worker is still active. No new launch.")
         STOP.unlink(missing_ok=True)
         signal.signal(signal.SIGTERM, request_stop)
         signal.signal(signal.SIGINT, request_stop)
+        if INIT and action == "after-two-marks":
+            # Wait for the existing controller and its workers without stopping them.
+            other = ROOT / "results" / RUNS["two-marks"][0]
+            if batch_busy(other):
+                log("Waiting for two-marks to release its controller and worker locks. No stop requested.")
+                while batch_busy(other):
+                    if stopping or STOP.is_file():
+                        return 130
+                    time.sleep(5)
+                if stopping or STOP.is_file():
+                    return 130
+        check_other_batches(allow_refit=action in ("switch","check"))
         with tempfile.TemporaryDirectory(prefix="lcl_bic_") as tmp:
             caches = [str(Path(tmp) / str(i)) for i in range(JOBS)]
             for path in caches:
                 Path(path).mkdir()
-            if TWO_MARKS:
+            if INIT:
+                log("Checking all 225 tracks and the four independent HMM starts.")
+            elif TWO_MARKS:
                 log("Checking H3K27ac + H3K4me1, seeds and R engine before any stop.")
             else:
                 log("Checking saved HMMs and R engine." if CHMM else "Checking inputs and R engine before handover.")

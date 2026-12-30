@@ -9,9 +9,15 @@ usage() {
   echo "Usage: bash $here/bic.sh {status|check|switch|start|stop}" >&2
   echo "       bash $here/bic.sh {chmm|chmm-refit} {status|check|start|stop}" >&2
   echo "       bash $here/bic.sh two-marks {status|check|switch|start|stop}" >&2
+  echo "       bash $here/bic.sh init {status|check|start|after-two-marks|stop}" >&2
   exit 2
 }
-if [[ $# -gt 0 && $1 == two-marks ]]; then
+if [[ $# -gt 0 && $1 == init ]]; then
+  runner+=("$1")
+  log=logs/zou_lcl75_init.log
+  shift
+  [[ $# == 1 && $1 != switch ]] || usage
+elif [[ $# -gt 0 && $1 == two-marks ]]; then
   runner+=("$1")
   log=logs/zou_lcl75_ac_me1.log
   shift
@@ -27,9 +33,10 @@ export VECLIB_MAXIMUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 # The native chromosome loop explicitly requests a team of 22.
 export OMP_NUM_THREADS=1 OMP_DYNAMIC=FALSE OMP_THREAD_LIMIT=22
 [[ $# == 1 ]] || usage
+[[ $1 != after-two-marks || ${runner[-1]} == init ]] || usage
 case "$1" in
   status|check|stop) exec "${runner[@]}" "$1" ;;
-  start|switch)
+  start|switch|after-two-marks)
     mkdir -p logs
     nohup "${runner[@]}" "$1" >> "$log" 2>&1 </dev/null &
     pid=$!
