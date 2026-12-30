@@ -1,9 +1,10 @@
 # Zou LCL 75명 · 상태 수 선택과 전이행 군집 분석
 
-모든 분석은 같은 225개 열과 모든 200 bp 구간을 사용한다. 저장소 루트에서 목적에 맞는 실행 파일을 선택한다.
+모든 분석은 75명의 200 bp 구간 전체를 사용한다. 두 표지 분석은 150개 열, 세 표지 분석은 225개 열을 사용한다. 아래 명령은 저장소 루트에서 실행한다.
 
 | 목적 | 실행 파일 | 동시 작업 × 스레드 | `switch`가 중단할 수 있는 기존 작업 |
 |---|---|---|---|
+| H3K27ac + H3K4me1의 40·60·80·100상태 HMM → CHMM 적합 | `bic.sh two-marks` | 4 × 22 | `chmm-refit` 배치만 |
 | Newton 하한과 EM 허용오차를 조정한 CHMM 2~100상태 재적합 | `bic.sh chmm-refit` | 4 × 22 | `switch` 사용 불가 |
 | 저장된 HMM에서 시작하는 CHMM 2~100상태의 BIC 비교 | `bic.sh chmm` | 4 × 22 | `switch` 사용 불가 |
 | 일반 HMM 2~100상태의 BIC 비교 | `bic.sh` | 4 × 22 | 확인된 EpiATLAS, CLL 및 Zou 85·100상태 작업 |
@@ -12,6 +13,34 @@
 **이전 작업을 유지하려면 `start`를 사용한다.** 중단 대상 작업이 남아 있으면 시작을 보류한다. `switch`는 `status`로 대상을 확인한 뒤 사용한다. `start`와 지원되는 `switch` 명령은 `nohup`으로 실행한다. 접수 메시지 이후 로그에서 실제 시작 여부를 확인한다.
 
 Linux의 Rscript, 기존 CHMMs 패키지, Rcpp 빌드 환경, OpenMP, Python 3.8 이상, `flock`과 `nohup`을 사용한다. 자료를 받으려면 `curl`도 필요하다. 저장소의 `code/Functions/`와 이 폴더, `epiatlas18/restart_3jobs.py`가 필요하다. 추가 Python 패키지는 사용하지 않는다.
+
+## 두 표지로 40·60·80·100상태 HMM과 CHMM 적합
+
+기존 세 표지 분석에서 사용한 `ready.rds`를 그대로 읽는다. 서버에 코드를 반영한 뒤 아래 명령을 한 번 실행한다.
+
+```bash
+p=code/Real_data_analysis/zou_lcl75/bic.sh
+bash "$p" two-marks switch
+```
+
+`switch`는 150개 열의 구성, 네 초기값, R 계산을 먼저 검사한다. 검사를 통과하고 남은 적합이 있으면 `chmm-refit`에만 중단을 요청한다. 해당 배치와 2~100상태 작업의 잠금이 모두 풀려야 시작한다. 이미 종료됐으면 그대로 진행한다. 180초가 지나도 잠금이 남으면 강제 종료 없이 새 작업을 보류한다. 이전 배치의 완료 결과와 HMM은 유지되며 중단된 CHMM의 λ 탐색은 재실행 시 처음부터 진행된다.
+
+```bash
+bash "$p" two-marks status
+tail -F logs/zou_lcl75_ac_me1.log
+# 필요할 때만 사용
+bash "$p" two-marks check    # 사전 검사만 수행
+bash "$p" two-marks stop     # 두 표지 배치만 중단
+bash "$p" two-marks start    # 다른 배치가 종료된 뒤 미완료 작업 재개
+```
+
+각 상태 수에 22스레드를 배정한다. 각 작업은 HMM을 먼저 학습하고 수렴한 HMM에서 CHMM을 시작한다. HMM은 매 EM 반복을 저장한다. 완료한 상태 수는 검증 후 건너뛴다.
+
+- **입력**은 hg19 chr1–22의 14,405,156개 구간이다. H3K27ac 75열과 H3K4me1 75열만 남기고 같아진 패턴을 합친 후 염색체별 연속 구간을 다시 센다. 양성 구간은 3,052,664개이며 같은 양성 패턴이 두 번 이상 이어진 구간은 124,023개, 해당 패턴은 1,150종이다. 동일한 H3K4me1 신호를 갖는 NA18856과 NA18858도 원자료대로 유지한다.
+- **초기화**에는 두 표지의 연속 양성 구간 수 상위 39·59·79·99개 패턴과 배경 1개를 각각 사용한다. 학습에는 모든 구간을 사용한다.
+- **공용 기본 설정**을 사용한다. HMM은 EM 허용오차 10⁻⁶, 최대 1,000회다. CHMM은 Newton 갱신 대상 `A_vec > 1e-6`, EM 허용오차 10⁻⁵, 최대 30회, ADMM 최대 100회다. 기존 λ 후보 60개와 조기 종료 규칙을 유지한다. `bic_refit.R`에서는 수렴 기록 기능만 재사용한다.
+- **결과**는 `results/zou_lcl75_ac_me1/`에 저장한다. `features.tsv`와 `ranked_patterns.tsv`는 열과 초기 패턴 순위, `hmm/M40/` 등은 HMM과 중간 저장본, `M40/` 등은 CHMM과 `lambda.tsv`를 담는다. 상태별 로그는 `logs/zou_lcl75_ac_me1/M40.log` 등에서 확인한다.
+- **비교**는 `bic.tsv`에서 확인한다. `groups`는 전체 전이행이 서로 다른 군집 수 G이며 자유도는 150M + G(M−1)이다. λ가 0이면 CHMM BIC와 군집 수를 비운다. 네 작업 종료 후 양의 λ가 선택된 모형 중 BIC가 가장 낮은 모형을 `best.tsv`에 기록한다. 두 표지와 세 표지는 관측변수가 달라 BIC 절댓값을 직접 비교할 수 없다.
 
 ## Newton 갱신 기준과 EM 허용오차를 조정한 CHMM 재적합
 
@@ -145,7 +174,7 @@ tail -n 10 -F logs/zou_lcl75_M85.log logs/zou_lcl75_M100.log
 - `results/zou_lcl75/M85/`와 `results/zou_lcl75/M100/`에 초기값, `HMM*.rds`, `CHMM*.rds`, `summary.tsv`를 구분해 저장한다. `groups.tsv`에는 상태별 군집과 225개 방출확률, `row_distances.tsv`에는 자기전이를 포함한 전이행 전체의 L2 거리와 방출확률 벡터의 L2 거리가 있다.
 - `summary.tsv`에 선택된 λ, 군집 수, HMM과 CHMM의 로그우도와 BIC를 기록한다. `clustered`는 선택된 적합에서 전이행이 묶인 경우, `no_fusion`은 양의 λ에서 묶이지 않은 경우, `hmm_fallback`은 채택한 λ가 없어 HMM으로 돌아간 경우다. 이 요약표로는 ADMM 수렴 여부를 판단할 수 없다.
 
-## 공통 입력과 초기화
+## 세 표지 원자료와 공통 초기화 규칙
 
 [Zou, Maciejewski & Ernst (2025)](https://doi.org/10.1038/s42003-025-08179-5)의 LCL 시료 75명에서 H3K27ac, H3K4me1, H3K4me3를 측정한 225개 열을 사용한다. hg19의 chr1–22를 각각 독립 서열로 처리하고, 200 bp 구간 14,405,156개를 모두 학습한다. 같은 구간에서 얻은 225개 값을 하나의 관측벡터로 묶는다.
 

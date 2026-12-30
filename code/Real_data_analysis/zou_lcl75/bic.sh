@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Both CHMM runs read the same saved HMMs. Their logs and outputs are separate.
+# The two-mark run fits its own HMMs. All batches have separate output and logs.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../../.."
 here=code/Real_data_analysis/zou_lcl75
@@ -8,9 +8,14 @@ runner=(python3 -u -B "$here/bic_queue.py")
 usage() {
   echo "Usage: bash $here/bic.sh {status|check|switch|start|stop}" >&2
   echo "       bash $here/bic.sh {chmm|chmm-refit} {status|check|start|stop}" >&2
+  echo "       bash $here/bic.sh two-marks {status|check|switch|start|stop}" >&2
   exit 2
 }
-if [[ $# -gt 0 && ( $1 == chmm || $1 == chmm-refit ) ]]; then
+if [[ $# -gt 0 && $1 == two-marks ]]; then
+  runner+=("$1")
+  log=logs/zou_lcl75_ac_me1.log
+  shift
+elif [[ $# -gt 0 && ( $1 == chmm || $1 == chmm-refit ) ]]; then
   runner+=("$1")
   log=logs/zou_lcl75_chmm_bic.log
   if [[ $1 == chmm-refit ]]; then log=logs/zou_lcl75_chmm_bic_n10_e6.log; fi

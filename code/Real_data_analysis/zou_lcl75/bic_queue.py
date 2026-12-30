@@ -21,9 +21,13 @@ RUNS = {
     "hmm": ("zou_lcl75_bic", "bic_fit.R"),
     "chmm": ("zou_lcl75_chmm_bic", "bic_chmm.R"),
     "chmm-refit": ("zou_lcl75_chmm_bic_n10_e6", "bic_refit.R"),
+    "two-marks": ("zou_lcl75_ac_me1", "bic_two_marks.R"),
 }
 MODE = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in RUNS else "hmm"
 CHMM = MODE != "hmm"
+TWO_MARKS = MODE == "two-marks"
+TRACE = MODE in ("chmm-refit", "two-marks")
+FEATURES = 150 if TWO_MARKS else 225
 RUN, R_FILE = RUNS[MODE]
 HMM_DEST = ROOT / "results" / RUNS["hmm"][0]
 DEST = ROOT / "results" / RUN
@@ -31,7 +35,8 @@ LOGS = ROOT / "logs" / RUN
 LOCK = DEST / ".batch.lock"
 STOP = DEST / ".stop"
 SCRIPT = str(HERE / R_FILE)
-ORDERS = tuple(range(100, 1, -1))
+ALL_ORDERS = tuple(range(100, 1, -1))
+ORDERS = (100, 80, 60, 40) if TWO_MARKS else ALL_ORDERS
 JOBS, THREADS = 4, 22
 HMM_FIELDS = ("M","chromosomes","bins","features","iterations","converged","relative_change",
           "loglik","df","BIC","distinct_rows","model_md5")
@@ -41,7 +46,7 @@ CHMM_FIELDS = ("M","groups","M_minus_G","status","lambda","chmm_BIC","hmm_BIC","
                "chmm_loglik","hmm_loglik","df","chromosomes","bins","features")
 FIELDS = CHMM_FIELDS if CHMM else HMM_FIELDS
 REFIT_FIELDS = ("EM", "em_converged", "admm_at_cap", "admm_unconverged")
-if MODE == "chmm-refit":
+if TRACE:
     FIELDS += REFIT_FIELDS
 SCORE = "chmm_BIC" if CHMM else "BIC"
 stopping = False
@@ -65,9 +70,9 @@ def hmm_result(m, base):
         raise ValueError(f"Malformed {path}")
     row = rows[0]
     n, g = int(row["bins"]), int(row["distinct_rows"])
-    df = m*225 + g*(m-1)
+    df = m*FEATURES + g*(m-1)
     delta = -2*float(row["loglik"]) + df*math.log(n) - float(row["BIC"])
-    valid = (int(row["M"]) == m and n == 14405156 and int(row["features"]) == 225
+    valid = (int(row["M"]) == m and n == 14405156 and int(row["features"]) == FEATURES
              and int(row["chromosomes"]) == THREADS and 1 <= g <= m and df == int(row["df"])
              and 2 <= int(row["iterations"]) <= 1000 and row["converged"] in ("TRUE","FALSE")
              and (row["converged"] == "TRUE" or int(row["iterations"]) == 1000)
@@ -107,7 +112,7 @@ def chmm_result(m):
     if len(rows) != 1 or tuple(rows[0]) != SUMMARY or None in rows[0].values():
         raise ValueError(f"Malformed {path}")
     row = rows[0]
-    hmm = hmm_result(m, HMM_DEST / f"M{m}")
+    hmm = hmm_result(m, (DEST / "hmm" if TWO_MARKS else HMM_DEST) / f"M{m}")
     if (not hmm or hmm["converged"] != "TRUE" or int(row["states"]) != m
             or any(row[k] != hmm[k] for k in ("bins","features","chromosomes"))
             or abs(float(row["hmm_BIC"]) - float(hmm["BIC"])) >= 0.001
@@ -122,7 +127,7 @@ def chmm_result(m):
         row.update(M_minus_G="", df="", delta_vs_hmm="")
     else:
         g = int(row["groups"])
-        df = m*225 + g*(m-1)
+        df = m*FEATURES + g*(m-1)
         bic = float(row["chmm_BIC"])
         expected = -2*float(row["chmm_loglik"]) + df*math.log(int(row["bins"]))
         if not (0 < lam < 1 and 1 <= g <= m and abs(expected-bic) < 0.001
@@ -133,7 +138,7 @@ def chmm_result(m):
     hashes = [f"{hashlib.md5(p.read_bytes()).hexdigest()} {p.name}" for p in files]
     if hashes != marker.read_text().splitlines():
         raise ValueError(f"Changed CHMM results in {base}. No overwrite.")
-    if MODE == "chmm-refit":
+    if TRACE:
         row.update(refit_stats(base, lam, row))
     return row
 
@@ -190,6 +195,9 @@ def active():
 def status():
     if MODE == "chmm-refit":
         print(f"{RUN}: Newton > 1e-10, EM tolerance 1e-6")
+    if TWO_MARKS:
+        print(f"{RUN}: H3K27ac + H3K4me1, 75 donors, HMM -> CHMM, {JOBS} x {THREADS} threads")
+        print("chmm-refit:", "active" if batch_busy(ROOT / "results" / RUNS["chmm-refit"][0]) else "idle")
     bic_handover.inspect_previous()
     rows = collected()
     running = active()
@@ -200,7 +208,7 @@ def status():
         clustered = sum(r["status"]=="clustered" for r in rows.values())
         print("CHMM BIC batch:", state, f"finished={len(rows)}/{len(ORDERS)}",
               f"scored={len(rows)-len(bad)} clustered={clustered} running={running} fallback={bad}")
-        if MODE == "chmm-refit":
+        if TRACE:
             flagged = sorted(m for m, r in rows.items() if eligible(r) and
                              (r["em_converged"] != "TRUE" or int(r["admm_unconverged"])))
             print(f"Selected fits with incomplete EM or ADMM convergence: {flagged}")
@@ -208,6 +216,14 @@ def status():
         print("BIC batch:", state, f"finished={len(rows)}/{len(ORDERS)} converged={len(rows)-len(bad)}",
               f"running={running} nonconverged={bad}")
     for m in running:
+        if TWO_MARKS:
+            base = DEST / "hmm" / f"M{m}"
+            phase = "CHMM" if (base / "summary.tsv").is_file() else "HMM"
+            trace = base / "hmm_iterations.tsv"
+            if phase == "HMM" and trace.is_file():
+                phase += " EM=" + trace.read_text().strip().splitlines()[-1].split("\t")[1]
+            print(f"  M={m} {phase} log={LOGS}/M{m}.log")
+            continue
         if CHMM:
             print(f"  M={m} log={LOGS}/M{m}.log")
             continue
@@ -237,6 +253,8 @@ def preflight(mode, cache):
     env = dict(os.environ, LCL_BIC_CACHE=cache)
     env.pop("LCL_BIC_COLUMNS_OK", None)
     if not (download.DATA/"ready.rds").exists() and not (HMM_DEST/"ready.rds").exists():
+        if TWO_MARKS:
+            raise RuntimeError("Missing the original 225-track ready.rds. No stop or new fits.")
         if CHMM:
             raise RuntimeError("Missing the packed HMM input. No rebuild or HMM refit.")
         for r in download.TRACKS:
@@ -332,6 +350,38 @@ def schedule(rows, caches):
     return 0
 
 
+def batch_busy(base):
+    # Other sweeps may have workers outside this run's four orders.
+    return bool(bic_handover.busy(base / ".batch.lock") or
+                any(bic_handover.busy(base / f"M{m}/.fit.lock") for m in ALL_ORDERS))
+
+
+def check_other_batches(allow_refit=False):
+    for mode, (name, _) in RUNS.items():
+        if mode == MODE or (TWO_MARKS and allow_refit and mode == "chmm-refit"):
+            continue
+        other = HMM_DEST if mode == "hmm" else ROOT / "results" / name
+        if batch_busy(other):
+            raise RuntimeError(f"Another BIC batch is active in {other}. No new launch.")
+
+
+def stop_refit():
+    # The running controller already watches its own .stop file and reaps its
+    # own children. Never use the legacy HMM handover or kill a PID here.
+    refit = ROOT / "results" / RUNS["chmm-refit"][0]
+    if bic_handover.busy(refit / ".batch.lock"):
+        (refit / ".stop").touch()
+        log("Requested stop of chmm-refit only. Waiting for its controller and workers.")
+    deadline = time.monotonic() + 180
+    while batch_busy(refit):
+        if stopping or STOP.is_file():
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("chmm-refit still holds locks. No forced kill or new fits.")
+        time.sleep(2)
+    log("chmm-refit is idle.")
+
+
 def main(action):
     if not sys.platform.startswith("linux") or not Path("/proc/self/stat").is_file():
         raise SystemExit("Run on the Linux analysis server with /proc.")
@@ -347,7 +397,7 @@ def main(action):
         else:
             log("No BIC controller is active.")
         return 0
-    if action not in ("start","switch","check") or (CHMM and action=="switch"):
+    if action not in ("start","switch","check") or (CHMM and not TWO_MARKS and action=="switch"):
         raise SystemExit("Use bic.sh")
     DEST.mkdir(parents=True,exist_ok=True)
     LOGS.mkdir(parents=True,exist_ok=True)
@@ -357,13 +407,7 @@ def main(action):
         except BlockingIOError:
             log("BIC batch is already active. No action.")
             return 0
-        for mode, (name, _) in RUNS.items():
-            if mode == MODE:
-                continue
-            other = HMM_DEST if mode == "hmm" else ROOT / "results" / name
-            if (bic_handover.busy(other / ".batch.lock") or
-                    any(bic_handover.busy(other / f"M{m}/.fit.lock") for m in ORDERS)):
-                raise RuntimeError(f"Another BIC batch is active in {other}. No new launch.")
+        check_other_batches(allow_refit=action in ("switch","check"))
         if active():
             raise RuntimeError("A BIC worker is still active. No new launch.")
         STOP.unlink(missing_ok=True)
@@ -373,7 +417,10 @@ def main(action):
             caches = [str(Path(tmp) / str(i)) for i in range(JOBS)]
             for path in caches:
                 Path(path).mkdir()
-            log("Checking saved HMMs and R engine." if CHMM else "Checking inputs and R engine before handover.")
+            if TWO_MARKS:
+                log("Checking H3K27ac + H3K4me1, seeds and R engine before any stop.")
+            else:
+                log("Checking saved HMMs and R engine." if CHMM else "Checking inputs and R engine before handover.")
             preflight("check" if action=="check" else "prepare", caches[0])
             rows = collected()
             if action=="check":
@@ -387,6 +434,16 @@ def main(action):
                 if CHMM:
                     if any(bic_handover.inspect_previous()):
                         raise RuntimeError("Previous analyses still running. No stop or new fits.")
+                    if TWO_MARKS and action=="switch":
+                        check_other_batches(allow_refit=True)
+                        if stopping or STOP.is_file():
+                            return 130
+                        stop_refit()
+                        if stopping or STOP.is_file():
+                            return 130
+                        check_other_batches()
+                        if any(bic_handover.inspect_previous()):
+                            raise RuntimeError("Another analysis started during handover. No new fits.")
                 else:
                     bic_handover.handover(stop_old=(action=="switch"))
             else:
