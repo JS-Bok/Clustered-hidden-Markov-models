@@ -4,6 +4,7 @@
 
 | 목적 | 실행 파일 | 동시 작업 × 스레드 | `switch`가 중단할 수 있는 기존 작업 |
 |---|---|---|---|
+| 세 표지 Method 2의 112→101상태 추가 적합 | `bic.sh method2-101-112` | 최대 4 × 22 | 중단 없음 |
 | 세 표지 Method 2의 100→2상태 HMM 및 CHMM BIC 비교 | `bic.sh method2` | 최대 4 × 22 | 중단 없음 |
 | 세 표지의 80·100상태에서 초기화 방법 1·2 비교 | `bic.sh init` | 최대 4 × 22 | 중단 없음. 두 표지 작업 종료까지 대기 가능 |
 | H3K27ac + H3K4me1의 40·60·80·100상태 HMM → CHMM 적합 | `bic.sh two-marks` | 4 × 22 | `chmm-refit` 배치만 |
@@ -15,6 +16,22 @@
 **이전 작업을 유지하려면 `start`를 사용한다.** 중단 대상 작업이 남아 있으면 시작을 보류한다. `switch`는 `status`로 대상을 확인한 뒤 사용한다. `start`와 지원되는 `switch` 명령은 `nohup`으로 실행한다. 접수 메시지 이후 로그에서 실제 시작 여부를 확인한다.
 
 Linux의 Rscript, 기존 CHMMs 패키지, Rcpp 빌드 환경, OpenMP, Python 3.8 이상, `flock`과 `nohup`을 사용한다. 자료를 받으려면 `curl`도 필요하다. 저장소의 `code/Functions/`와 이 폴더, `epiatlas18/restart_3jobs.py`가 필요하다. 추가 Python 패키지는 사용하지 않는다.
+
+## Method 2로 101~112상태 추가 적합
+
+서버 저장소 루트에서 실행한다. 기존 225열 `ready.rds`를 그대로 읽고, 112·111·110·109상태부터 작업당 22스레드로 시작한다. 한 작업이 끝날 때마다 다음 상태 수를 배정한다. `start`에 입력 검사와 `nohup`이 포함된다.
+
+```bash
+p=code/Real_data_analysis/zou_lcl75/bic.sh
+LCL_METHOD2_JOBS=4 bash "$p" method2-101-112 start
+bash "$p" method2-101-112 status
+tail -n 20 -F logs/zou_lcl75_method2_101_112.log
+```
+
+- 각 M은 모든 양성 구간의 빈도 상위 M−1개 패턴과 배경 1개로 시작한다. 상위 111개를 원래 입력에서 한 번 계산하고 M마다 초기 전이행렬을 다시 만든다. 공용 `EM_MLE`로 HMM을 적합한 뒤 같은 M의 HMM에서 `EM_MPLE`를 시작한다. λ 후보 60개, 조기 종료, EM 기준, ADMM 상한 100회는 기존과 같다.
+- `bash "$p" method2-101-112 check`는 사전 검사만 한다. `stop`은 이 배치만 중단한다. `idle` 확인 후 같은 `start` 명령으로 재개한다. 완료한 M을 검증해 건너뛰고 HMM은 마지막 저장 반복부터 이어간다. 선택된 CHMM이 아직 없으면 저장된 HMM에서 첫 λ부터 다시 계산한다. 개별 로그는 `logs/zou_lcl75_method2_101_112/M112.log` 등이다.
+- 결과는 `results/zou_lcl75_method2_101_112/`에 저장한다. `bic.tsv`, `best.tsv`, `best_hmm.tsv`, `bic.pdf`는 **새 12개**만 비교한다. λ=0인 행은 CHMM BIC를 비운다. BIC가 낮은 모형의 `em_converged`와 `admm_unconverged`도 확인한다.
+- 12개 완료 후 기존 `results/zou_lcl75_method2/`의 99건과 입력·추정 코드·상위 99개 패턴이 모두 검증되면 새 폴더에 `bic_2_112.tsv`, `best_2_112.tsv`, `best_hmm_2_112.tsv`를 추가한다. 전체 111건을 기준으로 BIC 차이를 다시 계산한다. 기존 결과가 없어도 12개는 독립적으로 실행된다.
 
 ## Method 2로 100상태부터 2상태까지 적합
 

@@ -25,13 +25,15 @@ RUNS = {
     "two-marks": ("zou_lcl75_ac_me1", "bic_two_marks.R"),
     "init": ("zou_lcl75_init", "bic_init.R"),
     "method2": ("zou_lcl75_method2", "bic_method2.R"),
+    "method2-101-112": ("zou_lcl75_method2_101_112", "bic_method2_101_112.R"),
 }
 MODE = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in RUNS else "hmm"
 CHMM = MODE != "hmm"
 TWO_MARKS = MODE == "two-marks"
 INIT = MODE == "init"
-METHOD2 = MODE == "method2"
-TRACE = MODE in ("chmm-refit", "two-marks", "init", "method2")
+EXTENDED = MODE == "method2-101-112"
+METHOD2 = MODE == "method2" or EXTENDED
+TRACE = METHOD2 or MODE in ("chmm-refit", "two-marks", "init")
 FEATURES = 150 if TWO_MARKS else 225
 RUN, R_FILE = RUNS[MODE]
 HMM_DEST = ROOT / "results" / RUNS["hmm"][0]
@@ -41,11 +43,14 @@ LOCK = DEST / ".batch.lock"
 STOP = DEST / ".stop"
 SCRIPT = str(HERE / R_FILE)
 ALL_ORDERS = tuple(range(100, 1, -1))
+EXTRA_ORDERS = tuple(range(112, 100, -1))
 ORDERS = (100, 80, 60, 40) if TWO_MARKS else ALL_ORDERS
 INIT_TASKS = tuple((method, m) for m in (100, 80) for method in ("method1", "method2"))
 JOBS, THREADS = 4, 22
 if INIT:
     ORDERS = INIT_TASKS
+elif EXTENDED:
+    ORDERS = EXTRA_ORDERS
 if INIT or METHOD2:
     setting = "LCL_METHOD2_JOBS" if METHOD2 else "LCL_INIT_JOBS"
     jobs = os.environ.get(setting, "4")
@@ -252,7 +257,7 @@ def compare_starts(rows):
     write_table("comparison.tsv", fields, report)
 
 
-def publish(rows):
+def write_scores(rows, final, suffix=""):
     # A lambda=0 return completes an order but contributes no CHMM score.
     best = leading(rows)
     report = []
@@ -260,13 +265,42 @@ def publish(rows):
         row = rows[m]
         diff = float(row[SCORE]) - float(best[SCORE]) if eligible(row) else ("" if CHMM else "NA")
         report.append(dict(row, delta_BIC=diff))
-    write_table("bic.tsv", FIELDS + ("delta_BIC",), report)
-    final = len(rows) == len(ORDERS) and (CHMM or all(eligible(r) for r in rows.values()))
-    write_table("best.tsv", FIELDS, [best] if final and best else [])
+    write_table(f"bic{suffix}.tsv", FIELDS + ("delta_BIC",), report)
+    write_table(f"best{suffix}.tsv", FIELDS, [best] if final and best else [])
     if METHOD2:
         best_hmm = min(rows.values(), key=lambda r: (float(r["hmm_BIC"]), int(r["M"])), default=None)
         keys = ("M","hmm_loglik","hmm_BIC","hmm_iterations")
-        write_table("best_hmm.tsv", keys, [{k: best_hmm[k] for k in keys}] if final else [])
+        write_table(f"best_hmm{suffix}.tsv", keys, [{k: best_hmm[k] for k in keys}] if final else [])
+
+
+def earlier_method2():
+    # Optional read-only comparison. Do not trust an old summary or mix inputs,
+    # shared estimation versions, or seed orderings from unrelated runs.
+    old = ROOT / "results" / RUNS["method2"][0]
+    if not (old / "analysis.key").is_file():
+        return None
+    current = set((DEST / "analysis.key").read_text().splitlines())
+    previous = set((old / "analysis.key").read_text().splitlines())
+    seeds = old / "ranked_patterns.tsv"
+    seed_line = f"input {hashlib.md5(seeds.read_bytes()).hexdigest()} {seeds.relative_to(ROOT).as_posix()}"
+    # The two keys differ only in the extra driver and the signed ranking file.
+    common = {line for line in current if not line.endswith(("/ranked_patterns.tsv", "/" + R_FILE))}
+    # Header + 99 positive patterns for the old M=100 model.
+    prefix = (DEST / "ranked_patterns.tsv").read_text().splitlines()[:100]
+    if previous != common | {seed_line} or seeds.read_text().splitlines() != prefix:
+        raise ValueError("Method 2 input, code or top 99 patterns differ")
+    prior = {}
+    for m in ALL_ORDERS:
+        r = read_chmm(m, old / f"M{m}", old / "hmm" / f"M{m}", True, "method2")
+        if not r:
+            raise ValueError(f"Missing Method 2 M{m}")
+        prior[m] = r
+    return prior
+
+
+def publish(rows):
+    final = len(rows) == len(ORDERS) and (CHMM or all(eligible(r) for r in rows.values()))
+    write_scores(rows, final)
     if INIT or METHOD2:
         compare_starts(rows)
     return final
@@ -286,7 +320,8 @@ def status():
         print(f"{RUN}: 225 tracks, method1=run bins, method2=all bins, M=80/100, HMM -> CHMM")
         print("two-marks:", "active" if batch_busy(ROOT / "results" / RUNS["two-marks"][0]) else "idle")
     if METHOD2:
-        print(f"{RUN}: 225 tracks, method2=all bins, M=100..2, HMM -> CHMM, {THREADS} threads per fit")
+        print(f"{RUN}: 225 tracks, method2=all bins, M={ORDERS[0]}..{ORDERS[-1]}, "
+              f"HMM -> CHMM, {JOBS} jobs x {THREADS} threads")
     bic_handover.inspect_previous()
     rows = collected()
     running = active()
@@ -425,6 +460,20 @@ def schedule(rows, caches):
         return 130
     rows = collected()
     final = publish(rows)
+    if EXTENDED and final and not failures:
+        try:
+            prior = earlier_method2()
+        except (OSError, ValueError, KeyError, TypeError, csv.Error) as exc:
+            log(f"Cannot verify M=2..100: {exc}")
+            prior = None
+        if prior:
+            write_scores({**prior, **rows}, True, "_2_112")
+            log("Verified all 111 Method 2 results. Combined comparison: bic_2_112.tsv")
+        else:
+            # A previous successful comparison may have lost its source files.
+            if (DEST / "bic_2_112.tsv").exists():
+                write_scores({}, False, "_2_112")
+            log("Keeping only M=101..112 scores. Combined comparison unavailable.")
     if not INIT and ((CHMM and rows) or leading(rows)):
         subprocess.run(["Rscript",SCRIPT,"plot"], stdin=subprocess.DEVNULL, check=True)
     if not final or failures:
@@ -453,7 +502,7 @@ def batch_busy(base):
     if base.name == RUNS["init"][0]:
         return any(bic_handover.busy(base / method / f"M{m}/.fit.lock")
                    for method, m in INIT_TASKS)
-    return any(bic_handover.busy(base / f"M{m}/.fit.lock") for m in ALL_ORDERS)
+    return any(bic_handover.busy(base / f"M{m}/.fit.lock") for m in ALL_ORDERS + EXTRA_ORDERS)
 
 
 def check_other_batches(allow_refit=False):
@@ -535,6 +584,8 @@ def main(action):
                 Path(path).mkdir()
             if INIT:
                 log("Checking all 225 tracks and the four independent HMM starts.")
+            elif EXTENDED:
+                log("Checking 225 tracks and Method 2, M=112..101. No pilot imports.")
             elif METHOD2:
                 log("Checking 225 tracks and Method 2, M=100..2. Checking prior M100/M80 for reuse.")
             elif TWO_MARKS:
